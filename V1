@@ -1,0 +1,2933 @@
+import tkinter as tk
+from tkinter import filedialog, ttk, messagebox, Toplevel, simpledialog
+import cv2
+import numpy as np
+from PIL import Image, ImageTk
+import pandas as pd
+import os
+import matplotlib.pyplot as plt
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+import matplotlib
+import tempfile
+import shutil
+from fpdf import FPDF
+from matplotlib.backends.backend_tkagg import NavigationToolbar2Tk
+from sklearn.cluster import KMeans
+from sklearn.preprocessing import StandardScaler
+from scipy import stats
+import warnings
+warnings.filterwarnings('ignore')
+
+# Set dark style for plots
+plt.style.use('dark_background')
+
+
+# --- CUSTOM STYLE ---
+def setup_styles():
+    style = ttk.Style()
+    style.theme_use('clam')
+
+    BG_DARK = "#2b2b2b"
+    BG_LIGHT = "#3c3f41"
+    FG_TEXT = "#ffffff"
+    ACCENT = "#007acc"
+
+    style.configure("TFrame", background=BG_DARK)
+    style.configure("TLabel", background=BG_DARK, foreground=FG_TEXT, font=("Segoe UI", 10))
+    style.configure("Header.TLabel", font=("Segoe UI", 12, "bold"), foreground=ACCENT)
+
+    style.configure("TButton", background=BG_LIGHT, foreground=FG_TEXT, borderwidth=1, font=("Segoe UI", 10))
+    style.map("TButton", background=[("active", ACCENT)])
+
+    style.configure("Accent.TButton", background=ACCENT, foreground="white", font=("Segoe UI", 10, "bold"))
+
+    style.configure("TEntry", fieldbackground=BG_LIGHT, foreground=FG_TEXT, borderwidth=0)
+    style.configure("TCombobox", fieldbackground=BG_LIGHT, foreground=FG_TEXT, arrowcolor="white")
+    style.map("TCombobox", fieldbackground=[("readonly", BG_LIGHT)], selectbackground=[("readonly", ACCENT)])
+
+    style.configure("TLabelframe", background=BG_DARK, foreground=FG_TEXT, bordercolor="#555555")
+    style.configure("TLabelframe.Label", background=BG_DARK, foreground=ACCENT, font=("Segoe UI", 10, "bold"))
+
+    style.configure("TNotebook", background=BG_DARK, borderwidth=0)
+    style.configure("TNotebook.Tab", background=BG_LIGHT, foreground=FG_TEXT, padding=[10, 5])
+    style.map("TNotebook.Tab", background=[("selected", ACCENT)])
+
+    style.configure("TRadiobutton", background=BG_DARK, foreground=FG_TEXT, font=("Segoe UI", 10))
+    style.map("TRadiobutton", background=[("active", BG_DARK)])
+
+
+class DefectClassifier:
+    """K-means clustering for defect categorization beyond red/yellow."""
+
+    def __init__(self, n_clusters=4):
+        self.n_clusters = n_clusters
+        self.kmeans = None
+        self.scaler = StandardScaler()
+        self.cluster_labels = {}
+
+    def fit_predict(self, data_dict):
+        if len(data_dict) < self.n_clusters:
+            return {sn: (0, "Uncategorized") for sn in data_dict.keys()}
+
+        sns = list(data_dict.keys())
+        features = []
+        for sn in sns:
+            d = data_dict[sn]
+            features.append([
+                d.get('red', 0),
+                d.get('yel', 0),
+                d.get('total_delaminated', 0),
+                d.get('severity_index', 1.0),
+                d.get('cluster_count', 0),
+                d.get('largest_defect', 0)
+            ])
+
+        X = np.array(features)
+        X_scaled = self.scaler.fit_transform(X)
+
+        self.kmeans = KMeans(n_clusters=self.n_clusters, random_state=42, n_init=10)
+        cluster_ids = self.kmeans.fit_predict(X_scaled)
+
+        centroids = self.scaler.inverse_transform(self.kmeans.cluster_centers_)
+        self.cluster_labels = self._assign_cluster_labels(centroids)
+
+        results = {}
+        for sn, cluster_id in zip(sns, cluster_ids):
+            results[sn] = (int(cluster_id), self.cluster_labels[cluster_id])
+
+        return results
+
+    def _assign_cluster_labels(self, centroids):
+        labels = {}
+        cluster_info = []
+
+        for i, centroid in enumerate(centroids):
+            red, yel, total, severity, count, largest = centroid
+            cluster_info.append({
+                'id': i,
+                'severity': severity,
+                'total': total,
+                'red': red,
+                'distributed': count > 5,
+                'localized': largest > total * 0.5 if total > 0 else False
+            })
+
+        cluster_info.sort(key=lambda x: x['severity'], reverse=True)
+
+        for rank, info in enumerate(cluster_info):
+            cid = info['id']
+            if rank == 0:
+                labels[cid] = "Critical Severe"
+            elif info['localized']:
+                labels[cid] = "Localized Defect"
+            elif info['distributed']:
+                labels[cid] = "Distributed Moderate"
+            elif info['total'] < 5:
+                labels[cid] = "Minimal Impact"
+            else:
+                labels[cid] = "Moderate"
+
+        return labels
+
+    def get_cluster_colors(self):
+        return {
+            "Critical Severe": "#ff0000",
+            "Localized Defect": "#ff8800",
+            "Distributed Moderate": "#ffaa44",
+            "Moderate": "#ffdd77",
+            "Minimal Impact": "#88ff88",
+            "Uncategorized": "#888888"
+        }
+
+
+class TrendPredictor:
+    """Linear regression and ARIMA for degradation forecasting."""
+
+    @staticmethod
+    def predict_linear(stage_indices, scores, n_future=2):
+        if len(scores) < 2:
+            return None
+
+        X = np.array(stage_indices)
+        y = np.array(scores)
+
+        slope, intercept, r_value, p_value, std_err = stats.linregress(X, y)
+
+        future_indices = range(len(stage_indices), len(stage_indices) + n_future)
+        predictions = [(idx, slope * idx + intercept) for idx in future_indices]
+        current_fit = [slope * x + intercept for x in X]
+
+        return {
+            'slope': slope,
+            'intercept': intercept,
+            'r_squared': r_value ** 2,
+            'predictions': predictions,
+            'current_fit': current_fit,
+            'p_value': p_value
+        }
+
+    @staticmethod
+    def predict_arima(scores, n_future=2):
+        try:
+            from statsmodels.tsa.arima.model import ARIMA
+        except ImportError:
+            return None
+
+        if len(scores) < 4:
+            return None
+
+        try:
+            model = ARIMA(scores, order=(1, 1, 1))
+            fitted = model.fit()
+
+            forecast = fitted.forecast(steps=n_future)
+            conf_int = fitted.get_forecast(steps=n_future).conf_int()
+
+            return {
+                'predictions': forecast.tolist(),
+                'conf_lower': conf_int.iloc[:, 0].tolist(),
+                'conf_upper': conf_int.iloc[:, 1].tolist()
+            }
+        except:
+            return None
+
+
+class AnomalyDetector:
+    """Statistical outlier detection for unusual progression patterns."""
+
+    @staticmethod
+    def detect_anomalies(stage_scores_by_sn, threshold=2.0):
+        results = {}
+        overall_deltas = []
+        max_step_deltas = []
+        sn_list = []
+
+        for sn, scores in stage_scores_by_sn.items():
+            if len(scores) < 2:
+                continue
+
+            sn_list.append(sn)
+            overall_delta = scores[-1] - scores[0]
+            overall_deltas.append(overall_delta)
+
+            step_deltas = [scores[i+1] - scores[i] for i in range(len(scores)-1)]
+            max_step_deltas.append(max(step_deltas) if step_deltas else 0)
+
+        if len(overall_deltas) < 3:
+            return {sn: {'is_anomaly': False, 'reason': 'Insufficient data', 'z_score': 0,
+                        'overall_delta': 0, 'max_step_delta': 0}
+                    for sn in stage_scores_by_sn.keys()}
+
+        mean_delta = np.mean(overall_deltas)
+        std_delta = np.std(overall_deltas)
+
+        for sn, overall_delta, max_step in zip(sn_list, overall_deltas, max_step_deltas):
+            z_score = (overall_delta - mean_delta) / std_delta if std_delta > 0 else 0
+
+            is_anomaly = False
+            reason = "Normal"
+
+            if abs(z_score) > threshold:
+                is_anomaly = True
+                if z_score > 0:
+                    reason = f"Extreme degradation (Z={z_score:.2f})"
+                else:
+                    reason = f"Unusual improvement (Z={z_score:.2f})"
+            elif max_step > 15:
+                is_anomaly = True
+                reason = f"Sudden spike (+{max_step:.1f} in one stage)"
+
+            results[sn] = {
+                'is_anomaly': is_anomaly,
+                'reason': reason,
+                'z_score': z_score,
+                'overall_delta': overall_delta,
+                'max_step_delta': max_step
+            }
+
+        return results
+
+
+class SpatialHeatmap:
+    """Generate 5x5 grid heatmaps for defect distribution."""
+
+    @staticmethod
+    def build_grid_matrix(boxes_data, metric='score', grid_size=5):
+        matrix = np.zeros((grid_size, grid_size))
+        counts = np.zeros((grid_size, grid_size))
+
+        for box in boxes_data:
+            idx = box.get('index', -1)
+            if idx < 0 or idx >= grid_size * grid_size:
+                continue
+
+            row = idx // grid_size
+            col = idx % grid_size
+            value = box.get(metric, 0)
+
+            matrix[row, col] += value
+            counts[row, col] += 1
+
+        mask = counts > 0
+        matrix[mask] = matrix[mask] / counts[mask]
+
+        return matrix
+
+    @staticmethod
+    def plot_heatmap(ax, matrix, title, cmap='hot', show_values=True):
+        im = ax.imshow(matrix, cmap=cmap, aspect='auto', interpolation='nearest')
+        ax.set_title(title, fontsize=12, color='#007acc', fontweight='bold')
+        ax.set_xlabel('Column', fontsize=10, color='white')
+        ax.set_ylabel('Row', fontsize=10, color='white')
+        ax.set_xticks(range(5))
+        ax.set_yticks(range(5))
+        ax.set_xticklabels(range(1, 6), color='white')
+        ax.set_yticklabels(range(1, 6), color='white')
+        ax.tick_params(colors='white')
+
+        if show_values:
+            for i in range(matrix.shape[0]):
+                for j in range(matrix.shape[1]):
+                    ax.text(j, i, f'{matrix[i, j]:.1f}',
+                           ha="center", va="center", color="white",
+                           fontsize=9, fontweight='bold')
+
+        return im
+
+
+# --- HELPER DIALOG ---
+class StageTagDialog(simpledialog.Dialog):
+    def body(self, master):
+        ttk.Label(master, text="Select Stage Sequence:").pack(pady=5)
+        self.stage_var = tk.StringVar(value="Interim")
+        self.cb = ttk.Combobox(master, textvariable=self.stage_var,
+                               values=("Initial", "Interim 1", "Interim 2", "Final", "Custom"), state="readonly")
+        self.cb.pack(pady=5)
+        ttk.Label(master, text="Custom Name (Optional):").pack(pady=5)
+        self.entry = ttk.Entry(master)
+        self.entry.pack(pady=5)
+        return self.cb
+
+    def apply(self):
+        val = self.stage_var.get()
+        cust = self.entry.get().strip()
+        self.result = cust if (val == "Custom" and cust) else val
+
+
+# --- PDF GENERATOR CLASS ---
+class CSAM_PDF_Report(FPDF):
+    def header(self):
+        self.set_font('Arial', 'B', 15)
+        self.cell(0, 10, 'CSAM Automated Analysis Report', 0, 1, 'C')
+        self.ln(5)
+
+    def chapter_title(self, title):
+        self.set_font('Arial', 'B', 12)
+        self.set_fill_color(200, 220, 255)
+        self.cell(0, 10, f'  {title}', 0, 1, 'L', 1)
+        self.ln(4)
+
+    def add_stat_table(self, title, data_list):
+        self.set_font('Arial', 'B', 10)
+        self.cell(0, 8, title, 0, 1)
+        self.set_font('Arial', '', 9)
+        self.cell(30, 7, 'Serial Num', 1)
+        self.cell(40, 7, 'Value', 1)
+        self.ln()
+        for item in data_list:
+            self.cell(30, 7, str(item['SN']), 1)
+            self.cell(40, 7, f"{item['Val']:.2f}", 1)
+            self.ln()
+        self.ln(5)
+
+
+# --- DUAL-MODE DASHBOARD ---
+
+class StageManagerDialog(simpledialog.Dialog):
+    """Dialog to manage stage sequencing and order"""
+
+    def __init__(self, parent, stages_dict):
+        self.stages_dict = stages_dict
+        self.result = None
+        super().__init__(parent, "Manage Stage Sequence")
+
+    def body(self, master):
+        ttk.Label(master, text="Drag to reorder stages (Initial should be first):",
+                 font=("Segoe UI", 10, "bold")).pack(pady=10)
+
+        # Create listbox with current order
+        list_frame = ttk.Frame(master)
+        list_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        scrollbar = ttk.Scrollbar(list_frame)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.listbox = tk.Listbox(list_frame, height=15, font=("Segoe UI", 10),
+                                  bg="#3c3f41", fg="white", selectmode=tk.SINGLE,
+                                  yscrollcommand=scrollbar.set)
+        self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.config(command=self.listbox.yview)
+
+        # Populate with current stages
+        self.stage_names = []
+        sorted_stages = sorted(self.stages_dict.items(),
+                              key=lambda x: x[1].get('sequence', 999))
+
+        for stage_name, stage_info in sorted_stages:
+            seq = stage_info.get('sequence', 999)
+            self.listbox.insert(tk.END, f"{stage_name} (seq: {seq})")
+            self.stage_names.append(stage_name)
+
+        # Buttons for reordering
+        btn_frame = ttk.Frame(master)
+        btn_frame.pack(pady=10)
+
+        ttk.Button(btn_frame, text="⬆ Move Up", command=self.move_up).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_frame, text="⬇ Move Down", command=self.move_down).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_frame, text="🗑️ Delete Stage", command=self.delete_stage).pack(side=tk.LEFT, padx=5)
+
+        ttk.Label(master, text="Recommended order: Initial → Interim(s) → Final",
+                 foreground="#007acc").pack(pady=5)
+
+        return self.listbox
+
+    def move_up(self):
+        try:
+            idx = self.listbox.curselection()[0]
+            if idx > 0:
+                # Swap in list
+                self.stage_names[idx], self.stage_names[idx-1] = self.stage_names[idx-1], self.stage_names[idx]
+
+                # Update listbox
+                self.listbox.delete(idx)
+                stage_name = self.stage_names[idx-1]
+                seq = self.stages_dict[stage_name].get('sequence', 999)
+                self.listbox.insert(idx-1, f"{stage_name} (seq: {seq})")
+                self.listbox.selection_set(idx-1)
+        except:
+            pass
+
+    def move_down(self):
+        try:
+            idx = self.listbox.curselection()[0]
+            if idx < len(self.stage_names) - 1:
+                # Swap in list
+                self.stage_names[idx], self.stage_names[idx+1] = self.stage_names[idx+1], self.stage_names[idx]
+
+                # Update listbox
+                self.listbox.delete(idx)
+                stage_name = self.stage_names[idx+1]
+                seq = self.stages_dict[stage_name].get('sequence', 999)
+                self.listbox.insert(idx+1, f"{stage_name} (seq: {seq})")
+                self.listbox.selection_set(idx+1)
+        except:
+            pass
+
+    def delete_stage(self):
+        try:
+            idx = self.listbox.curselection()[0]
+            stage_name = self.stage_names[idx]
+
+            if messagebox.askyesno("Confirm Delete", f"Remove stage '{stage_name}'?"):
+                self.listbox.delete(idx)
+                self.stage_names.pop(idx)
+        except:
+            pass
+
+    def apply(self):
+        # Update sequences based on final order
+        self.result = {}
+        for idx, stage_name in enumerate(self.stage_names):
+            self.result[stage_name] = idx * 10
+
+        # Also track deleted stages
+        self.deleted_stages = [s for s in self.stages_dict.keys() if s not in self.stage_names]
+
+
+class StageImportDialog(simpledialog.Dialog):
+    """Dialog to import stages with predefined categories: Initial, Interim, Final"""
+
+    def __init__(self, parent, title):
+        self.result = []
+        super().__init__(parent, title)
+
+    def body(self, master):
+        ttk.Label(master, text="Select folders for each stage",
+                  font=("Segoe UI", 11, "bold")).pack(pady=10)
+        ttk.Label(master, text="Leave blank to skip a stage. Initial is required as baseline.",
+                  font=("Segoe UI", 9), foreground="#888888").pack(pady=(0, 15))
+
+        # Frame for stage inputs
+        self.stage_entries = {}
+
+        # Initial Stage (Required)
+        self._create_stage_row(master, "Initial", required=True)
+
+        # Interim Stage (Optional)
+        self._create_stage_row(master, "Interim", required=False)
+
+        # Final Stage (Optional)
+        self._create_stage_row(master, "Final", required=False)
+
+        return master
+
+    def _create_stage_row(self, parent, stage_name, required=False):
+        """Create a row for each stage type"""
+        frame = ttk.Frame(parent, relief=tk.RIDGE, borderwidth=2, padding=10)
+        frame.pack(fill=tk.X, padx=5, pady=8)
+
+        # Stage label with required indicator
+        label_text = f"{stage_name}" + (" (Required)" if required else " (Optional)")
+        ttk.Label(frame, text=label_text, font=("Segoe UI", 10, "bold"),
+                  foreground="#007acc" if required else "#888888").grid(
+            row=0, column=0, columnspan=3, sticky='w', pady=(0, 5))
+
+        ttk.Label(frame, text="Folder:").grid(row=1, column=0, sticky='w')
+
+        pathvar = tk.StringVar()
+        pathentry = ttk.Entry(frame, textvariable=pathvar, width=50)
+        pathentry.grid(row=1, column=1, padx=5)
+
+        def browse():
+            folder = filedialog.askdirectory(title=f"Select {stage_name} Stage Folder")
+            if folder:
+                pathvar.set(folder)
+
+        ttk.Button(frame, text="Browse", command=browse, width=12).grid(row=1, column=2)
+
+        self.stage_entries[stage_name] = pathvar
+
+    def validate(self):
+        """Ensure at least Initial stage is selected"""
+        if not self.stage_entries["Initial"].get().strip():
+            messagebox.showerror("Error", "Initial stage is required as the baseline!")
+            return False
+        return True
+
+    def apply(self):
+        """Collect selected stages"""
+        self.result = []
+        for stage_name in ["Initial", "Interim", "Final"]:
+            path = self.stage_entries[stage_name].get().strip()
+            if path:
+                self.result.append((path, stage_name))
+
+
+class ComparisonReviewDeck:
+    def __init__(self, parent, stage_data, current_data=None, current_img=None, current_stage_name=None):
+        self.inactive_devices = None
+        self.pnl_base = None
+        self.lbl_detail_sn = None
+        self.detail_frame = None
+        self.window = Toplevel(parent)
+        self.window.title(f"CSAM Analytics Dashboard")
+        self.window.state('zoomed')
+        self.window.configure(bg="#2b2b2b")
+
+        self.stage_data = stage_data
+        self.current_img = current_img
+        self.curr_name = current_stage_name
+        self.current_data = current_data if current_data else []
+
+        # Initialize advanced analysis tools
+        self.defect_classifier = DefectClassifier(n_clusters=4)
+        self.trend_predictor = TrendPredictor()
+        self.anomaly_detector = AnomalyDetector()
+        self.classification_result = {}
+        self.anomaly_info = {}
+
+        # 1. Inject "Live" data (if available) BEFORE sorting stages
+        if self.current_img is not None:
+            c_data_dict = {}
+            for b in self.current_data:
+                # Uses 'sn' key to match the new main class format
+                c_data_dict[b['sn']] = {
+                    'score': b['result']['score'],
+                    'red': b['result']['red'],
+                    'rect': b['rect'],
+                    'is_live': True
+                }
+            stage_key = self.curr_name if self.curr_name else "Current"
+            if stage_key not in self.stage_data:
+                # FIX: Assign sequence 999 so Live data always plots LAST (right side of chart)
+                self.stage_data[stage_key] = {'type': 'Live', 'data': c_data_dict, 'sequence': 999}
+
+        if len(self.stage_data) < 1:
+            self.window.destroy()
+            return
+
+        # 2. FIX: Sort stages based on 'sequence' (0=Initial, 100=Final)
+        # This ensures the trend chart plots Time -> Right
+        self.available_stages = sorted(
+            list(self.stage_data.keys()),
+            key=lambda x: self.stage_data[x].get('sequence', 999)
+        )
+
+        all_sns = set()
+        for s in self.stage_data: all_sns.update(self.stage_data[s]['data'].keys())
+        self.sn_list = sorted(list(all_sns),
+                              key=lambda x: int(''.join(filter(str.isdigit, x))) if any(c.isdigit() for c in x) else x)
+        self.current_idx = 0
+
+        # --- TOP CONTROLS ---
+        top_frame = ttk.Frame(self.window, padding=10)
+        top_frame.pack(fill=tk.X)
+
+        # View Mode Toggle
+        self.view_mode = tk.StringVar(value="List")
+        ttk.Label(top_frame, text="View Mode:").pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Radiobutton(top_frame, text="List View (Scan All)", variable=self.view_mode, value="List",
+                        command=self.switch_view).pack(side=tk.LEFT)
+        ttk.Radiobutton(top_frame, text="Detailed Analysis (Charts)", variable=self.view_mode, value="Detail",
+                        command=self.switch_view).pack(side=tk.LEFT, padx=10)
+
+        # Find Initial stage (for Baseline label)
+        initial_stage = None
+        for stage in self.available_stages:
+            if 'initial' in stage.lower():
+                initial_stage = stage
+                break
+
+        if not initial_stage and len(self.available_stages) > 0:
+            initial_stage = self.available_stages[0]
+
+        # Comparison Controls
+        initialstage = None
+        for stage in self.available_stages:
+            if stage == "Initial":
+                initialstage = stage
+                break
+        if not initialstage and len(self.available_stages) > 0:
+            initialstage = self.available_stages[0]
+
+        comparisonpanel = ttk.Frame(top_frame, relief=tk.RIDGE, borderwidth=1, padding=8)
+        comparisonpanel.pack(side=tk.LEFT, padx=(20, 10), pady=2)
+
+        baselinecard = ttk.Frame(comparisonpanel)
+        baselinecard.pack(side=tk.LEFT, padx=5)
+        ttk.Label(baselinecard, text="BASELINE", font=("Segoe UI", 8), foreground="#888888").pack(anchor='w')
+        self.var_A = tk.StringVar(value=initialstage if initialstage else "")
+        ttk.Label(baselinecard, textvariable=self.var_A, foreground="#00aaff", font=("Segoe UI", 11, "bold")).pack(
+            anchor='w')
+
+        ttk.Separator(comparisonpanel, orient='vertical').pack(side=tk.LEFT, fill='y', padx=8)
+
+        self.comparisonvars = []
+        self.comparisoncombos = []
+        comparisonstages = [s for s in self.available_stages if s != initialstage]
+
+        if len(comparisonstages) > 0:
+            comparecontainer = ttk.Frame(comparisonpanel)
+            comparecontainer.pack(side=tk.LEFT)
+            ttk.Label(comparecontainer, text="COMPARE TO:", font=("Segoe UI", 8), foreground="#888888").pack(anchor='w')
+            dropdownframe = ttk.Frame(comparecontainer)
+            dropdownframe.pack(anchor='w', pady=(2, 0))
+
+            # Default to the LAST stage (usually Final or Current) for comparison
+            default_comp = comparisonstages[-1] if comparisonstages else ""
+            var = tk.StringVar(value=default_comp)
+
+            self.comparisonvars.append(var)
+            cb = ttk.Combobox(dropdownframe, textvariable=var, values=comparisonstages, state='readonly', width=18)
+            cb.pack(side=tk.LEFT, padx=2)
+            cb.bind('<<ComboboxSelected>>', self.refresh_data)
+            self.comparisoncombos.append(cb)
+        else:
+            ttk.Label(comparisonpanel, text="No comparison stages loaded", font=("Segoe UI", 9, "italic"),
+                      foreground="#888888").pack(side=tk.LEFT)
+
+        self.var_B = self.comparisonvars[0] if self.comparisonvars else tk.StringVar(value="")
+        self.cbB = self.comparisoncombos[0] if self.comparisoncombos else None
+
+        ttk.Button(top_frame, text="📊 Statistics", command=self.generate_statistics_dashboard,
+                   style="Accent.TButton").pack(side=tk.RIGHT, padx=3)
+        ttk.Button(top_frame, text="📄 PDF", command=self.generate_pdf_report).pack(side=tk.RIGHT, padx=3)
+        ttk.Button(top_frame, text="💾 Export", command=self.export_multistage).pack(side=tk.RIGHT, padx=3)
+
+        self.main_container = ttk.Frame(self.window)
+        self.main_container.pack(fill=tk.BOTH, expand=True)
+
+        self.init_list_view()
+        self.init_detail_view()
+        self.switch_view()
+        self.init_statistics_view()
+
+    def init_list_view(self):
+        self.list_frame = ttk.Frame(self.main_container)
+
+        # Header
+        h_frame = ttk.Frame(self.list_frame)
+        h_frame.pack(fill=tk.X, pady=5)
+        ttk.Label(h_frame, text="SN", width=8, font="bold").pack(side=tk.LEFT, padx=10)
+        ttk.Label(h_frame, text="Baseline", width=25, font="bold").pack(side=tk.LEFT, padx=10)
+        ttk.Label(h_frame, text="Difference", width=25, font="bold").pack(side=tk.LEFT, padx=10)
+        ttk.Label(h_frame, text="Comparison", width=25, font="bold").pack(side=tk.LEFT, padx=10)
+        ttk.Label(h_frame, text="Statistics", width=25, font="bold").pack(side=tk.LEFT, padx=10)
+        ttk.Label(h_frame, text="(Double-click row for details)", foreground="#007acc").pack(side=tk.RIGHT, padx=20)
+
+        # Scrollable Area
+        self.canvas_list = tk.Canvas(self.list_frame, bg="#2b2b2b", highlightthickness=0)
+        self.scrollbar = ttk.Scrollbar(self.list_frame, orient="vertical", command=self.canvas_list.yview)
+        self.scroll_content = ttk.Frame(self.canvas_list)
+
+        self.scroll_content.bind("<Configure>",
+                                 lambda e: self.canvas_list.configure(scrollregion=self.canvas_list.bbox("all")))
+        self.canvas_list.create_window((0, 0), window=self.scroll_content, anchor="nw")
+        self.canvas_list.configure(yscrollcommand=self.scrollbar.set)
+
+        self.canvas_list.pack(side="left", fill="both", expand=True)
+        self.scrollbar.pack(side="right", fill="y")
+
+    def init_detail_view(self):
+        self.detail_frame = ttk.Frame(self.main_container)
+
+        # Navigation Bar
+        nav_frame = ttk.Frame(self.detail_frame, padding=5)
+        nav_frame.pack(fill=tk.X)
+        ttk.Button(nav_frame, text="<< Previous SN", command=self.prev_sn).pack(side=tk.LEFT)
+        self.lbl_detail_sn = ttk.Label(nav_frame, text="SN --", font=("Segoe UI", 16, "bold"), foreground="#007acc")
+        self.lbl_detail_sn.pack(side=tk.LEFT, padx=30)
+        ttk.Button(nav_frame, text="Next SN >>", command=self.next_sn).pack(side=tk.LEFT)
+
+        # Images
+        img_row = ttk.Frame(self.detail_frame)
+        img_row.pack(fill=tk.BOTH, expand=True, pady=10)
+
+        self.pnl_base = self.create_panel(img_row, "Baseline", 0, 0)
+        self.pnl_diff = self.create_panel(img_row, "Difference Heatmap", 0, 1)
+        self.pnl_comp = self.create_panel(img_row, "Comparison", 0, 2)
+
+        img_row.columnconfigure(0, weight=1)
+        img_row.columnconfigure(1, weight=1)
+        img_row.columnconfigure(2, weight=1)
+        img_row.rowconfigure(0, weight=1)
+
+        # Analytics
+        stats_row = ttk.Frame(self.detail_frame)
+        stats_row.pack(fill=tk.BOTH, expand=True, pady=5)
+
+        self.txt_detail_stats = tk.Text(stats_row, height=8, width=40, font=("Consolas", 11), bg="#3c3f41", fg="white",
+                                        relief=tk.FLAT)
+        self.txt_detail_stats.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
+
+        self.fig, self.axs = plt.subplots(1, 2, figsize=(10, 3), dpi=100)
+        self.fig.patch.set_facecolor('#2b2b2b')
+        self.cvs = FigureCanvasTkAgg(self.fig, master=stats_row)
+        self.cvs.get_tk_widget().pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
+
+    def create_panel(self, parent, title, r, c):
+        f = ttk.LabelFrame(parent, text=title)
+        f.grid(row=r, column=c, sticky="nsew", padx=5)
+        l = ttk.Label(f, anchor="center")
+        l.pack(expand=True, fill=tk.BOTH)
+        return f
+
+    def switch_view(self):
+        mode = self.view_mode.get()
+        if mode == "List":
+            self.detail_frame.pack_forget()
+            self.list_frame.pack(fill=tk.BOTH, expand=True)
+            self.populate_list()
+        else:
+            self.list_frame.pack_forget()
+            self.detail_frame.pack(fill=tk.BOTH, expand=True)
+            self.load_detail(self.current_idx)
+
+    def refresh_data(self, event=None):
+        if self.view_mode.get() == "List":
+            self.populate_list()
+        else:
+            self.load_detail(self.current_idx)
+
+    # --- DATA HANDLING ---
+    def get_data(self, stage, sn):
+        if stage not in self.stage_data: return None, None
+        inf = self.stage_data[stage]
+        d_map = inf['data']
+        if sn not in d_map: return None, None
+
+        item = d_map[sn]
+        if item.get('is_live'):
+            x, y, w, h = item['rect']
+            img = self.current_img[max(0, y):min(self.current_img.shape[0], y + h),
+                  max(0, x):min(self.current_img.shape[1], x + w)].copy()
+            return img, item
+        else:
+            p = os.path.join(inf['dir'], item['filename'])
+            if os.path.exists(p): return cv2.imread(p), item
+            return None, item
+
+    # --- LIST VIEW LOGIC (UPDATED: BIG IMAGES) ---
+    def populate_list(self):
+        for w in self.scroll_content.winfo_children(): w.destroy()
+        self.list_imgs = []
+
+        name_a, name_b = self.var_A.get(), self.var_B.get()
+
+        for idx, sn in enumerate(self.sn_list):
+            im_a, stat_a = self.get_data(name_a, sn)
+            im_b, stat_b = self.get_data(name_b, sn)
+
+            # --- UPDATE: Larger Thumbnails ---
+            h, w = 150, 200  # Increased from 60,80
+            if im_a is None: im_a = np.zeros((h, w, 3), np.uint8)
+            if im_b is None: im_b = np.zeros((h, w, 3), np.uint8)
+            im_a = cv2.resize(im_a, (w, h))
+            im_b = cv2.resize(im_b, (w, h))
+
+            diff = cv2.absdiff(cv2.cvtColor(im_a, cv2.COLOR_BGR2GRAY), cv2.cvtColor(im_b, cv2.COLOR_BGR2GRAY))
+            diff_c = cv2.applyColorMap(diff, cv2.COLORMAP_JET)
+
+            def tkim(c):
+                return ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(c, cv2.COLOR_BGR2RGB)))
+
+            ta, td, tb = tkim(im_a), tkim(diff_c), tkim(im_b)
+            self.list_imgs.extend([ta, td, tb])
+
+            # Row
+            row = ttk.Frame(self.scroll_content, relief=tk.RIDGE, borderwidth=1)
+            row.pack(fill=tk.X, pady=5, padx=5)  # Increased padding
+
+            # Click to detail
+            def go_detail(e, i=idx):
+                self.current_idx = i
+                self.view_mode.set("Detail")
+                self.switch_view()
+
+            # Add anomaly flag if detected
+            anom_flag = ""
+            if hasattr(self, 'anomaly_info') and sn in self.anomaly_info:
+                if self.anomaly_info[sn].get('is_anomaly', False):
+                    anom_flag = " ⚠"
+
+            lbl_sn = tk.Label(row, text=sn + anom_flag, font=("Segoe UI", 12, "bold"),
+                              bg="#333", fg="white", width=8)
+            lbl_sn.pack(side=tk.LEFT, fill=tk.Y)
+            lbl_sn.bind("<Double-1>", go_detail)
+
+            for img in [ta, td, tb]:
+                l = tk.Label(row, image=img, bg="#222")
+                l.pack(side=tk.LEFT, padx=10)  # More spacing
+                l.bind("<Double-Button-1>", go_detail)
+
+                # Check active status in both stages
+                is_active_a = stat_a.get('is_active', True) if stat_a else False
+                is_active_b = stat_b.get('is_active', True) if stat_b else False
+
+                # Display based on activity status
+                if not is_active_a and not is_active_b:
+                    # Inactive in both stages
+                    txt = f"{name_a}: INACTIVE\n{name_b}: INACTIVE\nStatus: Omitted"
+                    col = "#888888"
+                elif not is_active_a:
+                    # Was inactive, now active (newly added)
+                    sc_b = stat_b['score'] if stat_b else 0
+                    txt = f"{name_a}: INACTIVE\n{name_b}: {sc_b:.1f}\nStatus: Added"
+                    col = "#00aaff"
+                elif not is_active_b:
+                    # Was active, now inactive (removed from test)
+                    sc_a = stat_a['score'] if stat_a else 0
+                    txt = f"{name_a}: {sc_a:.1f}\n{name_b}: INACTIVE\nStatus: Removed"
+                    col = "#ffaa00"
+                else:
+                    # Both active - normal comparison
+                    sc_a = stat_a['score'] if stat_a else 0
+                    sc_b = stat_b['score'] if stat_b else 0
+                    delta = sc_b - sc_a
+                    col = "#ff4444" if delta > 5 else "#00cc00"
+                    txt = f"{name_a}: {sc_a:.1f}\n{name_b}: {sc_b:.1f}\nDelta: {delta:+.1f}"
+
+                tk.Label(row, text=txt, fg=col, bg="#2b2b2b",
+                         font=("Consolas", 11, "bold")).pack(side=tk.LEFT, padx=20)
+
+    # --- DETAIL VIEW LOGIC ---
+    def prev_sn(self):
+        if self.current_idx > 0:
+            self.current_idx -= 1
+            self.load_detail(self.current_idx)
+
+    def next_sn(self):
+        if self.current_idx < len(self.sn_list) - 1:
+            self.current_idx += 1
+            self.load_detail(self.current_idx)
+
+    def load_detail(self, idx):
+        sn = self.sn_list[idx]
+        self.lbl_detail_sn.config(text=f"{sn} ({idx + 1}/{len(self.sn_list)})")
+
+        name_a, name_b = self.var_A.get(), self.var_B.get()
+        im_a, stat_a = self.get_data(name_a, sn)
+        im_b, stat_b = self.get_data(name_b, sn)
+
+        # High Res Display
+        pw = self.pnl_comp.winfo_width() - 10
+        ph = self.pnl_comp.winfo_height() - 30
+        if pw < 10: pw, ph = 400, 300
+
+        if im_a is None: im_a = np.zeros((ph, pw, 3), np.uint8)
+        if im_b is None: im_b = np.zeros((ph, pw, 3), np.uint8)
+
+        # Force resize base to comp
+        im_a = cv2.resize(im_a, (im_b.shape[1], im_b.shape[0])) if im_b.shape[0] > 0 else im_a
+
+        ga = cv2.cvtColor(im_a, cv2.COLOR_BGR2GRAY)
+        gb = cv2.cvtColor(im_b, cv2.COLOR_BGR2GRAY)
+        diff = cv2.absdiff(ga, gb)
+        diff_c = cv2.applyColorMap(diff, cv2.COLORMAP_JET)
+
+        def set_p(p, c):
+            r = cv2.resize(c, (pw, ph))
+            im = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(r, cv2.COLOR_BGR2RGB)))
+            l = p.winfo_children()[0]
+            l.configure(image=im);
+            l.image = im
+
+        set_p(self.pnl_base, im_a)
+        set_p(self.pnl_diff, diff_c)
+        set_p(self.pnl_comp, im_b)
+
+        # Stats with active status checking
+        is_active_a = stat_a.get('is_active', True) if stat_a else False
+        is_active_b = stat_b.get('is_active', True) if stat_b else False
+
+        txt = f"DETAILED METRICS: {sn}\n-----------------\n"
+
+        # Check if device is inactive in one or both stages
+        if not is_active_a or not is_active_b:
+            txt += f"⚠ DEVICE STATUS:\n"
+            if not is_active_a and not is_active_b:
+                txt += "  Inactive in both stages\n"
+                txt += "  (Unchecked in 'Check Active Devices')\n"
+            elif not is_active_a:
+                txt += f"  Inactive in {name_a}\n"
+                txt += f"  Active in {name_b}\n"
+                txt += "  Device was added in this stage\n"
+            else:
+                txt += f"  Active in {name_a}\n"
+                txt += f"  Inactive in {name_b}\n"
+                txt += "  Device was removed/omitted\n"
+            txt += "\n⚠ Comparison not applicable\n"
+        else:
+            # Both active - show normal comparison
+            sc_a = stat_a['score'] if stat_a else 0
+            sc_b = stat_b['score'] if stat_b else 0
+            delta = sc_b - sc_a
+            txt += f"Baseline ({name_a}): {sc_a:.2f}\n"
+            txt += f"Compare ({name_b}): {sc_b:.2f}\n"
+            txt += f"CHANGE (Delta): {delta:+.2f}\n"
+
+        self.txt_detail_stats.delete(1.0, tk.END)
+        self.txt_detail_stats.insert(tk.END, txt)
+
+        # Plots
+        self.axs[0].clear()
+        ha = cv2.calcHist([im_a], [2], None, [256], [0, 256])
+        hb = cv2.calcHist([im_b], [2], None, [256], [0, 256])
+        self.axs[0].plot(ha, color='#00aaff', linestyle='--', label=name_a)
+        self.axs[0].plot(hb, color='#ff4444', fillstyle='full', label=name_b)
+        self.axs[0].legend();
+        self.axs[0].set_title("Red Histogram");
+        self.axs[0].set_facecolor('#3c3f41')
+
+        self.axs[1].clear()
+        stages, scores = [], []
+        for sname in self.available_stages:
+            stages.append(sname)
+            sd = self.stage_data[sname]['data']
+            scores.append(sd[sn]['score'] if sn in sd else 0)
+        self.axs[1].plot(stages, scores, marker='o', color='#cc00cc')
+
+        # Add per-device trend prediction
+        idx = list(range(len(scores)))
+        lin = self.trend_predictor.predict_linear(idx, scores, n_future=1)
+        if lin:
+            self.axs[1].plot(idx, lin['current_fit'],
+                             linestyle='--', color='#00ffff', linewidth=2,
+                             label=f"Trend (slope={lin['slope']:.2f})")
+
+            for fut_idx, fut_val in lin['predictions']:
+                self.axs[1].plot(len(stages) + (fut_idx - len(stages)), fut_val,
+                                 marker='x', color='#00ffff', markersize=10)
+
+            self.axs[1].legend(facecolor='#2b2b2b', edgecolor='white', labelcolor='white')
+
+            # Add prediction to stats text
+            self.txt_detail_stats.insert(tk.END,
+                                         f"\n--- TREND ANALYSIS ---\n"
+                                         f"Slope: {lin['slope']:+.2f} pts/stage\n"
+                                         f"R-squared: {lin['r_squared']:.3f}\n"
+                                         f"Projected next: {lin['predictions'][0][1]:.1f}\n")
+
+            # Check if anomaly
+            if hasattr(self, 'anomaly_info') and sn in self.anomaly_info:
+                anom = self.anomaly_info[sn]
+                if anom['is_anomaly']:
+                    self.txt_detail_stats.insert(tk.END,
+                                                 f"\n⚠ ANOMALY DETECTED:\n{anom['reason']}\n",
+                                                 "anomaly")
+                    self.txt_detail_stats.tag_config("anomaly", foreground="#ff4444")
+
+        self.axs[1].set_title("Trend");
+        self.axs[1].set_facecolor('#3c3f41')
+        self.cvs.draw()
+
+    # --- PDF EXPORT ---
+    def generate_pdf_report(self):
+        f = filedialog.asksaveasfilename(defaultextension=".pdf", filetypes=[("PDF", "*.pdf")])
+        if not f: return
+        tmp_dir = tempfile.mkdtemp()
+
+        pdf = CSAM_PDF_Report()
+        pdf.add_page()
+
+        name_a, name_b = self.var_A.get(), self.var_B.get()
+        pdf.chapter_title(f"Comparison: {name_a} vs {name_b}")
+
+        deltas = []
+        for sn in self.sn_list:
+            _, sa = self.get_data(name_a, sn)
+            _, sb = self.get_data(name_b, sn)
+            va = sa['score'] if sa else 0
+            vb = sb['score'] if sb else 0
+            deltas.append({'SN': sn, 'Val': vb - va, 'Curr': vb})
+
+        deltas.sort(key=lambda x: x['Val'], reverse=True)
+        pdf.add_stat_table("Top 5 Highest Degradation:", deltas[:5])
+
+        deltas.sort(key=lambda x: x['Curr'], reverse=True)
+        pdf.add_stat_table("Top 5 Most Severe:", deltas[:5])
+
+        pdf.add_page()
+        pdf.chapter_title("Detailed Device Comparison")
+
+        y = pdf.get_y()
+        for i, sn in enumerate(self.sn_list):
+            if i > 0 and i % 5 == 0:
+                pdf.add_page();
+                y = pdf.get_y() + 10
+
+            im_a, sa = self.get_data(name_a, sn)
+            im_b, sb = self.get_data(name_b, sn)
+
+            h, w = 150, 200
+            if im_a is None: im_a = np.zeros((h, w, 3), np.uint8)
+            if im_b is None: im_b = np.zeros((h, w, 3), np.uint8)
+            im_a = cv2.resize(im_a, (w, h));
+            im_b = cv2.resize(im_b, (w, h))
+
+            diff = cv2.absdiff(cv2.cvtColor(im_a, cv2.COLOR_BGR2GRAY), cv2.cvtColor(im_b, cv2.COLOR_BGR2GRAY))
+            diff_c = cv2.applyColorMap(diff, cv2.COLORMAP_JET)
+
+            pa, pd_path, pb = os.path.join(tmp_dir, f"a{i}.jpg"), os.path.join(tmp_dir, f"d{i}.jpg"), os.path.join(
+                tmp_dir, f"b{i}.jpg")
+            cv2.imwrite(pa, im_a);
+            cv2.imwrite(pd_path, diff_c);
+            cv2.imwrite(pb, im_b)
+
+            pdf.set_font('Arial', 'B', 12)
+            pdf.text(10, y + 15, sn)
+            pdf.image(pa, x=35, y=y, w=30, h=25)
+            pdf.image(pd_path, x=70, y=y, w=30, h=25)
+            pdf.image(pb, x=105, y=y, w=30, h=25)
+
+            sc_a = sa['score'] if sa else 0
+            sc_b = sb['score'] if sb else 0
+            dlt = sc_b - sc_a
+
+            pdf.set_font('Arial', '', 9)
+            pdf.text(140, y + 8, f"Base: {sc_a:.1f}")
+            pdf.text(140, y + 16, f"Curr: {sc_b:.1f}")
+            pdf.set_text_color(255, 0, 0) if dlt > 5 else pdf.set_text_color(0, 150, 0)
+            pdf.text(140, y + 24, f"Delta: {dlt:+.1f}")
+            pdf.set_text_color(0, 0, 0)
+            y += 45
+
+        pdf.output(f)
+        shutil.rmtree(tmp_dir)
+        messagebox.showinfo("Success", "PDF Generated.")
+
+    # --- DATALOG EXPORT (UPDATED: MATRIX FORMAT) ---
+    def export_multistage(self):
+        f = filedialog.asksaveasfilename(defaultextension=".csv")
+        if not f: return
+
+        # Build Rows: Datalog Matrix Style
+        rows = []
+        for sn in self.sn_list:
+            r = {"Serial Number": sn}
+
+            prev_score = None
+
+            for sname in self.available_stages:
+                # Add columns for this stage
+                d = self.stage_data[sname]['data']
+
+                score = d[sn]['score'] if sn in d else 0
+                red = d[sn]['red'] if sn in d else 0
+                is_active = d[sn].get('is_active', True) if sn in d else False  # ← ADD
+
+                r[f"{sname}_Severity_Score"] = score
+                r[f"{sname}_Red_Area_%"] = red
+
+                # Calc Delta from previous stage if exists
+                if prev_score is not None:
+                    delta = score - prev_score
+                    r[f"Delta_{sname}"] = delta
+
+                prev_score = score
+
+                # Add classification and anomaly info if available
+                if hasattr(self, 'classification_result') and sn in self.classification_result:
+                    cluster_id, cluster_label = self.classification_result[sn]
+                    r[f"{sname}_Defect_Class"] = cluster_label
+
+                if hasattr(self, 'anomaly_info') and sn in self.anomaly_info:
+                    anom = self.anomaly_info[sn]
+                    r["Anomaly_Flag"] = "Yes" if anom.get('is_anomaly') else "No"
+                    r["Anomaly_Reason"] = anom.get('reason', '')
+                    r["Z_Score"] = anom.get('z_score', 0)
+
+            rows.append(r)
+
+        pd.DataFrame(rows).to_csv(f, index=False)
+        messagebox.showinfo("Done", "Datalog Matrix Saved.")
+
+    # ═══════════════════════════════════════════════════════════════════
+    # STATISTICS DASHBOARD METHODS
+    # ═══════════════════════════════════════════════════════════════════
+
+    def init_statistics_view(self):
+        """Initialize statistics and analytics view with improved scrolling"""
+        self.stats_frame = ttk.Frame(self.main_container)
+
+        # Top controls
+        controls = ttk.Frame(self.stats_frame, padding=10)
+        controls.pack(fill=tk.X)
+
+        left_panel = ttk.Frame(controls)
+        left_panel.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        ttk.Label(left_panel, text="📊 Statistical Analysis Dashboard",
+                  font=("Segoe UI", 16, "bold"), foreground="#007acc").pack(anchor='w')
+
+        help_text = "Comprehensive visual comparison • Scroll down to explore"
+        ttk.Label(left_panel, text=help_text,
+                  font=("Segoe UI", 9), foreground="#aaaaaa").pack(anchor='w', pady=(2, 0))
+
+        ttk.Button(controls, text="◀ Back to Comparison View",
+                   command=self.back_to_comparison).pack(side=tk.RIGHT)
+
+        # --- FIX 3: SCROLLABLE FRAME LOGIC ---
+        canvas_container = ttk.Frame(self.stats_frame)
+        canvas_container.pack(fill=tk.BOTH, expand=True)
+
+        self.stats_canvas = tk.Canvas(canvas_container, bg="#2b2b2b")
+        stats_scrollbar = ttk.Scrollbar(canvas_container, orient="vertical",
+                                        command=self.stats_canvas.yview)
+
+        # IMPORTANT: The window inside the canvas needs to be created,
+        # and we need to update the scrollregion whenever the inner frame changes size.
+        self.stats_scroll_frame = ttk.Frame(self.stats_canvas)
+
+        # Create the window inside the canvas
+        self.stats_canvas_window = self.stats_canvas.create_window(
+            (0, 0), window=self.stats_scroll_frame, anchor="nw"
+        )
+
+        def configure_scroll_region(event):
+            self.stats_canvas.configure(scrollregion=self.stats_canvas.bbox("all"))
+
+        def configure_window_width(event):
+            # Resize the inner frame to match the canvas width
+            self.stats_canvas.itemconfig(self.stats_canvas_window, width=event.width)
+
+        self.stats_scroll_frame.bind("<Configure>", configure_scroll_region)
+        self.stats_canvas.bind("<Configure>", configure_window_width)
+
+        self.stats_canvas.configure(yscrollcommand=stats_scrollbar.set)
+
+        # Mousewheel binding
+        def _on_mousewheel(event):
+            self.stats_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        self.stats_canvas.bind_all("<MouseWheel>", _on_mousewheel)
+
+        self.stats_canvas.pack(side="left", fill="both", expand=True)
+        stats_scrollbar.pack(side="right", fill="y")
+
+    def back_to_comparison(self):
+        """Return to list or detail view"""
+        self.stats_frame.pack_forget()
+        if self.view_mode.get() == "List":
+            self.list_frame.pack(fill=tk.BOTH, expand=True)
+        else:
+            self.detail_frame.pack(fill=tk.BOTH, expand=True)
+
+    def generate_statistics_dashboard(self):
+        """Generate comprehensive statistical analysis with multiple visualizations"""
+        # Clear existing content
+        for widget in self.stats_scroll_frame.winfo_children():
+            widget.destroy()
+
+        # Hide current view and show stats
+        self.list_frame.pack_forget()
+        self.detail_frame.pack_forget()
+        self.stats_frame.pack(fill=tk.BOTH, expand=True)
+
+        name_a, name_b = self.var_A.get(), self.var_B.get()
+
+        # Collect data for analysis - ONLY ACTIVE DEVICES IN BOTH STAGES
+        data_baseline = []
+        data_comparison = []
+        sns = []
+        inactive_sns = []  # Track devices inactive in either stage
+
+        for sn in self.sn_list:
+            _, stat_a = self.get_data(name_a, sn)
+            _, stat_b = self.get_data(name_b, sn)
+
+            # Check if device is active in both stages
+            is_active_a = stat_a.get('is_active', True) if stat_a else False
+            is_active_b = stat_b.get('is_active', True) if stat_b else False
+
+            # Track inactive devices
+            if not is_active_a or not is_active_b:
+                inactive_sns.append({
+                    'sn': sn,
+                    'baseline_active': is_active_a,
+                    'comparison_active': is_active_b
+                })
+                continue  # SKIP - don't include in statistics
+
+            # Only include if BOTH stages have data AND both are active
+            if stat_a and stat_b:
+                data_baseline.append(stat_a)
+                data_comparison.append(stat_b)
+                sns.append(sn)
+
+        # Store inactive list for later display
+        self.inactive_devices = inactive_sns
+
+        if len(data_baseline) == 0:
+            ttk.Label(self.stats_scroll_frame,
+                      text="No data available for analysis. Ensure both stages have analysis data.",
+                      font=("Segoe UI", 12), foreground="red").pack(pady=50)
+            return
+
+        # Perform defect classification on comparison stage
+        comp_features = {}
+        for sn, d in zip(sns, data_comparison):
+            comp_features[sn] = {
+                'score': d.get('score', 0),
+                'red': d.get('red', 0),
+                'yel': d.get('yel', 0),
+                'total_delaminated': d.get('total_delaminated', 0),
+                'severity_index': d.get('severity_index', 1.0),
+                'cluster_count': d.get('cluster_count', 0),
+                'largest_defect': d.get('largest_defect', 0)
+            }
+
+        self.classification_result = self.defect_classifier.fit_predict(comp_features)
+
+        # Store classifications in stage data
+        for sn in sns:
+            if sn in self.classification_result:
+                cluster_id, cluster_label = self.classification_result[sn]
+                if sn in self.stage_data[name_b]['data']:
+                    self.stage_data[name_b]['data'][sn]['cluster_id'] = cluster_id
+                    self.stage_data[name_b]['data'][sn]['defect_class'] = cluster_label
+
+                # Perform anomaly detection - ONLY FOR CONSISTENTLY ACTIVE DEVICES
+                stage_scores_by_sn = {}
+                for sn in self.sn_list:
+                    seq_scores = []
+                    all_active = True
+
+                    # Check if device is active in ALL stages
+                    for stage_name in self.available_stages:
+                        sd = self.stage_data[stage_name]['data']
+                        if sn in sd:
+                            if not sd[sn].get('is_active', True):
+                                all_active = False
+                                break
+                            seq_scores.append(sd[sn]['score'])
+                        else:
+                            all_active = False
+                            break
+
+                    # Only include devices active across ALL stages
+                    if all_active and len(seq_scores) == len(self.available_stages):
+                        stage_scores_by_sn[sn] = seq_scores
+
+                self.anomaly_info = self.anomaly_detector.detect_anomalies(stage_scores_by_sn, threshold=2.0)
+
+                # Mark inactive devices explicitly (NOT anomalies - just inactive)
+                for inactive_dev in getattr(self, 'inactive_devices', []):
+                    sn = inactive_dev['sn']
+                    self.anomaly_info[sn] = {
+                        'is_anomaly': False,
+                        'reason': 'Inactive in one or more stages',
+                        'z_score': 0,
+                        'overall_delta': 0,
+                        'max_step_delta': 0,
+                        'is_inactive': True  # Special flag
+                    }
+
+        # Store anomaly flags in stage data
+        for sn, anom_data in self.anomaly_info.items():
+            if anom_data.get('is_anomaly'):
+                for stage_name in self.available_stages:
+                    if sn in self.stage_data[stage_name]['data']:
+                        self.stage_data[stage_name]['data'][sn]['is_anomaly'] = True
+                        self.stage_data[stage_name]['data'][sn]['anomaly_reason'] = anom_data['reason']
+
+        # Create matplotlib figures
+        try:
+            self.create_summary_statistics(data_baseline, data_comparison, name_a, name_b)
+            self.create_severity_comparison_chart(data_baseline, data_comparison, sns, name_a, name_b)
+            self.create_degradation_ranking(data_baseline, data_comparison, sns, name_a, name_b)
+            self.create_delamination_distribution(data_baseline, data_comparison, name_a, name_b)
+            self.create_cluster_analysis(data_baseline, data_comparison, sns, name_a, name_b)
+            self.create_correlation_matrix(data_baseline, data_comparison, name_a, name_b)
+            self.create_progression_analysis(name_a, name_b)
+            self.create_defect_classification_panel(sns, name_b)
+            self.create_anomaly_detection_panel(sns)
+            self.create_inactive_devices_panel(name_a, name_b)  # ← ADD THIS LINE
+            self.create_spatial_heatmap_panel(name_b, 'score')
+            self.create_spatial_heatmap_panel(name_b, 'red')
+        except Exception as e:
+            import traceback
+            error_msg = f"Error generating statistics:\n{str(e)}\n\n{traceback.format_exc()}"
+            tk.Label(self.stats_scroll_frame, text=error_msg, font=("Consolas", 9),
+                     fg="red", bg="#2b2b2b", justify=tk.LEFT).pack(pady=20, padx=20)
+
+    def create_summary_statistics(self, data_a, data_b, name_a, name_b):
+        """Create summary statistics panel with modern styling"""
+        summary_frame = ttk.LabelFrame(self.stats_scroll_frame, text="Summary Statistics",
+                                      padding=15)
+        summary_frame.pack(fill=tk.BOTH, padx=10, pady=10, expand=False)
+
+        # Calculate statistics
+        scores_a = [d.get('score', 0) for d in data_a]
+        scores_b = [d.get('score', 0) for d in data_b]
+        deltas = [b - a for a, b in zip(scores_a, scores_b)]
+
+        total_delam_a = [d.get('total_delaminated', 0) for d in data_a]
+        total_delam_b = [d.get('total_delaminated', 0) for d in data_b]
+
+        red_a = [d.get('red', 0) for d in data_a]
+        red_b = [d.get('red', 0) for d in data_b]
+
+        # Create modern styled frame with grid layout
+        table_frame = ttk.Frame(summary_frame)
+        table_frame.pack(fill=tk.BOTH, expand=True)
+
+        # Configure grid weights
+        for i in range(4):
+            table_frame.columnconfigure(i, weight=1)
+
+        # Header row
+        headers = ["METRIC", name_a, name_b, "CHANGE"]
+        for col, header in enumerate(headers):
+            lbl = tk.Label(table_frame, text=header, font=("Segoe UI", 11, "bold"),
+                          bg="#007acc", fg="white", padx=15, pady=10, relief=tk.RIDGE, bd=1)
+            lbl.grid(row=0, column=col, sticky="ew")
+
+        # Data rows
+        stats_data = [
+            ("Composite Score (Mean)", f"{np.mean(scores_a):.2f}", f"{np.mean(scores_b):.2f}",
+             f"{np.mean(deltas):+.2f}", np.mean(deltas)),
+            ("Composite Score (Median)", f"{np.median(scores_a):.2f}", f"{np.median(scores_b):.2f}",
+             f"{np.median(deltas):+.2f}", np.median(deltas)),
+            ("Composite Score (Max)", f"{np.max(scores_a):.2f}", f"{np.max(scores_b):.2f}",
+             f"{np.max(scores_b)-np.max(scores_a):+.2f}", np.max(scores_b)-np.max(scores_a)),
+            ("Composite Score (Std Dev)", f"{np.std(scores_a):.2f}", f"{np.std(scores_b):.2f}",
+             f"{np.std(scores_b)-np.std(scores_a):+.2f}", np.std(scores_b)-np.std(scores_a)),
+            ("Total Delaminated (Mean %)", f"{np.mean(total_delam_a):.2f}", f"{np.mean(total_delam_b):.2f}",
+             f"{np.mean(total_delam_b)-np.mean(total_delam_a):+.2f}", np.mean(total_delam_b)-np.mean(total_delam_a)),
+            ("Red Area (Mean %)", f"{np.mean(red_a):.2f}", f"{np.mean(red_b):.2f}",
+             f"{np.mean(red_b)-np.mean(red_a):+.2f}", np.mean(red_b)-np.mean(red_a)),
+        ]
+
+        row_colors = ["#3c3f41", "#2b2b2b"]  # Alternating row colors
+
+        for idx, (metric, val_a, val_b, change, delta_val) in enumerate(stats_data):
+            row = idx + 1
+            bg_color = row_colors[idx % 2]
+
+            # Metric name
+            tk.Label(table_frame, text=metric, font=("Segoe UI", 10), bg=bg_color, fg="white",
+                    anchor="w", padx=15, pady=8).grid(row=row, column=0, sticky="ew")
+
+            # Baseline value
+            tk.Label(table_frame, text=val_a, font=("Segoe UI", 10), bg=bg_color, fg="#00aaff",
+                    anchor="center", padx=15, pady=8).grid(row=row, column=1, sticky="ew")
+
+            # Comparison value
+            tk.Label(table_frame, text=val_b, font=("Segoe UI", 10), bg=bg_color, fg="#ff8844",
+                    anchor="center", padx=15, pady=8).grid(row=row, column=2, sticky="ew")
+
+            # Change (color coded)
+            change_color = "#ff4444" if delta_val > 5 else "#00ff00" if delta_val < -0.5 else "#ffaa44"
+            tk.Label(table_frame, text=change, font=("Segoe UI", 10, "bold"), bg=bg_color, fg=change_color,
+                    anchor="center", padx=15, pady=8).grid(row=row, column=3, sticky="ew")
+
+        # Separator
+        separator = tk.Frame(table_frame, height=2, bg="#007acc")
+        separator.grid(row=len(stats_data)+1, column=0, columnspan=4, sticky="ew", pady=10)
+
+        # Device status summary
+        degraded = sum(1 for d in deltas if d > 5)
+        improved = sum(1 for d in deltas if d < -0.5)
+        stable = sum(1 for d in deltas if -0.5 <= d <= 5)
+        total = len(deltas)
+
+        status_frame = ttk.Frame(table_frame)
+        status_frame.grid(row=len(stats_data)+2, column=0, columnspan=4, sticky="ew", pady=10)
+
+        status_data = [
+            ("Degraded (>5pts)", degraded, f"{degraded/total*100:.1f}%", "#ff4444"),
+            ("Stable", stable, f"{stable/total*100:.1f}%", "#ffaa44"),
+            ("Improved", improved, f"{improved/total*100:.1f}%", "#00ff00")
+        ]
+
+        for idx, (status, count, pct, color) in enumerate(status_data):
+            status_frame.columnconfigure(idx, weight=1)
+
+            card = tk.Frame(status_frame, bg="#3c3f41", relief=tk.RAISED, bd=2)
+            card.grid(row=0, column=idx, padx=10, pady=5, sticky="ew")
+
+            tk.Label(card, text=status, font=("Segoe UI", 10, "bold"), bg="#3c3f41",
+                    fg="white", pady=5).pack()
+            tk.Label(card, text=str(count), font=("Segoe UI", 18, "bold"), bg="#3c3f41",
+                    fg=color, pady=5).pack()
+            tk.Label(card, text=pct, font=("Segoe UI", 9), bg="#3c3f41",
+                    fg=color, pady=5).pack()
+
+    def create_severity_comparison_chart(self, data_a, data_b, sns, name_a, name_b):
+        """Create bar chart comparing severity across all SNs"""
+        chart_frame = ttk.LabelFrame(self.stats_scroll_frame,
+                                     text="Severity Comparison by Serial Number", padding=10)
+        chart_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        fig, ax = plt.subplots(figsize=(16, 6), dpi=100)  # Wider figure
+        fig.patch.set_facecolor('#2b2b2b')
+        ax.set_facecolor('#3c3f41')
+
+        scores_a = [d.get('score', 0) for d in data_a]
+        scores_b = [d.get('score', 0) for d in data_b]
+
+        x = np.arange(len(sns))
+        width = 0.35
+
+        bars1 = ax.bar(x - width/2, scores_a, width, label=name_a, color='#00aaff', alpha=0.8)
+        bars2 = ax.bar(x + width/2, scores_b, width, label=name_b, color='#ff4444', alpha=0.8)
+
+        ax.set_xlabel('Serial Number', fontsize=12, color='white')
+        ax.set_ylabel('Composite Severity Score', fontsize=12, color='white')
+        ax.set_title('Severity Score Comparison Across All Devices', fontsize=14,
+                    color='#007acc', fontweight='bold')
+        ax.set_xticks(x)
+        ax.set_xticklabels(sns, rotation=45, ha='right', color='white')
+        ax.tick_params(colors='white')
+        ax.legend(loc='upper left', facecolor='#2b2b2b', edgecolor='white', labelcolor='white')
+        ax.grid(axis='y', alpha=0.3, color='white')
+
+        # Highlight degraded devices
+        for i, (a, b) in enumerate(zip(scores_a, scores_b)):
+            if b - a > 5:
+                ax.plot([i-width/2, i+width/2], [b+1, b+1], 'r-', linewidth=2)
+                ax.text(i, b+2, '⚠', ha='center', fontsize=14, color='red')
+
+        # ═══ FIX 2: Add interactive hover tooltips ═══
+        annot = ax.annotate("", xy=(0,0), xytext=(10,10), textcoords="offset points",
+                           bbox=dict(boxstyle="round", fc="#1e1e1e", ec="#007acc", lw=2),
+                           arrowprops=dict(arrowstyle="->", color='#007acc'),
+                           color='white', fontsize=10, fontweight='bold')
+        annot.set_visible(False)
+
+        def hover(event):
+            if event.inaxes == ax:
+                for i, (bar1, bar2) in enumerate(zip(bars1, bars2)):
+                    cont1, _ = bar1.contains(event)
+                    cont2, _ = bar2.contains(event)
+
+                    if cont1:
+                        annot.xy = (bar1.get_x() + bar1.get_width()/2, bar1.get_height())
+                        text = f"{sns[i]}\n{name_a}: {scores_a[i]:.2f}\nDelta: {scores_b[i]-scores_a[i]:+.2f}"
+                        annot.set_text(text)
+                        annot.set_visible(True)
+                        fig.canvas.draw_idle()
+                        return
+                    elif cont2:
+                        annot.xy = (bar2.get_x() + bar2.get_width()/2, bar2.get_height())
+                        text = f"{sns[i]}\n{name_b}: {scores_b[i]:.2f}\nDelta: {scores_b[i]-scores_a[i]:+.2f}"
+                        annot.set_text(text)
+                        annot.set_visible(True)
+                        fig.canvas.draw_idle()
+                        return
+
+                annot.set_visible(False)
+                fig.canvas.draw_idle()
+
+        fig.canvas.mpl_connect("motion_notify_event", hover)
+        # ═══════════════════════════════════════════
+
+        plt.tight_layout()
+
+        # ═══ FIX 3: Center the canvas properly ═══
+        canvas_widget = FigureCanvasTkAgg(fig, master=chart_frame)
+        canvas_widget.draw()
+        canvas_widget.get_tk_widget().pack(fill=tk.BOTH, expand=True, padx=0, pady=0)
+
+        # Add matplotlib toolbar for zoom/pan
+        toolbar = NavigationToolbar2Tk(canvas_widget, chart_frame)
+        toolbar.update()
+        # ═════════════════════════════════════════
+
+    def create_degradation_ranking(self, data_a, data_b, sns, name_a, name_b):
+        """Create horizontal bar chart showing worst degradation"""
+        chart_frame = ttk.LabelFrame(self.stats_scroll_frame,
+                                     text="Top 10 Devices with Highest Degradation", padding=10)
+        chart_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        scores_a = [d.get('score', 0) for d in data_a]
+        scores_b = [d.get('score', 0) for d in data_b]
+        deltas = [(b - a, sn, a, b) for a, b, sn in zip(scores_a, scores_b, sns)]
+        deltas.sort(reverse=True)
+
+        top_10 = deltas[:min(10, len(deltas))]
+
+        fig, ax = plt.subplots(figsize=(14, 7), dpi=100)  # Wider
+        fig.patch.set_facecolor('#2b2b2b')
+        ax.set_facecolor('#3c3f41')
+
+        y_pos = np.arange(len(top_10))
+        delta_values = [d[0] for d in top_10]
+        sn_labels = [d[1] for d in top_10]
+        baseline_vals = [d[2] for d in top_10]
+        current_vals = [d[3] for d in top_10]
+
+        colors = ['#ff4444' if d > 10 else '#ff8844' if d > 5 else '#ffaa44' for d in delta_values]
+        bars = ax.barh(y_pos, delta_values, color=colors, alpha=0.85)
+
+        # Add value labels
+        for i, (bar, delta, baseline, current) in enumerate(zip(bars, delta_values, baseline_vals, current_vals)):
+            width = bar.get_width()
+            ax.text(width + 0.5, bar.get_y() + bar.get_height()/2,
+                   f'+{delta:.1f}\n({baseline:.1f}→{current:.1f})',
+                   ha='left', va='center', color='white', fontsize=9, fontweight='bold')
+
+        ax.set_yticks(y_pos)
+        ax.set_yticklabels(sn_labels, color='white')
+        ax.set_xlabel('Severity Score Increase (Delta)', fontsize=12, color='white')
+        ax.set_title(f'Devices with Worst Degradation ({name_a} → {name_b})',
+                    fontsize=14, color='#007acc', fontweight='bold')
+        ax.tick_params(colors='white')
+        ax.grid(axis='x', alpha=0.3, color='white')
+        ax.invert_yaxis()
+
+        # ═══ FIX 2: Interactive tooltips ═══
+        annot = ax.annotate("", xy=(0,0), xytext=(10,10), textcoords="offset points",
+                           bbox=dict(boxstyle="round", fc="#1e1e1e", ec="#ff4444", lw=2),
+                           arrowprops=dict(arrowstyle="->", color='#ff4444'),
+                           color='white', fontsize=10, fontweight='bold')
+        annot.set_visible(False)
+
+        def hover(event):
+            if event.inaxes == ax:
+                for i, bar in enumerate(bars):
+                    cont, _ = bar.contains(event)
+                    if cont:
+                        annot.xy = (bar.get_width(), bar.get_y() + bar.get_height()/2)
+                        text = f"{sn_labels[i]}\nBaseline: {baseline_vals[i]:.2f}\nCurrent: {current_vals[i]:.2f}\nIncrease: +{delta_values[i]:.2f}"
+                        annot.set_text(text)
+                        annot.set_visible(True)
+                        fig.canvas.draw_idle()
+                        return
+                annot.set_visible(False)
+                fig.canvas.draw_idle()
+
+        fig.canvas.mpl_connect("motion_notify_event", hover)
+        # ═══════════════════════════════════════
+
+        plt.tight_layout()
+        canvas_widget = FigureCanvasTkAgg(fig, master=chart_frame)
+        canvas_widget.draw()
+        canvas_widget.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+
+        toolbar = NavigationToolbar2Tk(canvas_widget, chart_frame)
+        toolbar.update()
+
+    def create_delamination_distribution(self, data_a, data_b, name_a, name_b):
+        """Create distribution histograms and scatter plot"""
+        chart_frame = ttk.LabelFrame(self.stats_scroll_frame,
+                                     text="Delamination Distribution Analysis", padding=10)
+        chart_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5), dpi=100)
+        fig.patch.set_facecolor('#2b2b2b')
+
+        # Histogram of total delaminated area
+        ax1.set_facecolor('#3c3f41')
+        total_delam_a = [d.get('total_delaminated', 0) for d in data_a]
+        total_delam_b = [d.get('total_delaminated', 0) for d in data_b]
+
+        max_val = max(max(total_delam_a) if total_delam_a else 0, max(total_delam_b) if total_delam_b else 0)
+        if max_val > 0:
+            bins = np.linspace(0, max_val, 20)
+        else:
+            bins = 20
+
+        ax1.hist(total_delam_a, bins=bins, alpha=0.6, label=name_a, color='#00aaff', edgecolor='white')
+        ax1.hist(total_delam_b, bins=bins, alpha=0.6, label=name_b, color='#ff4444', edgecolor='white')
+        ax1.set_xlabel('Total Delaminated Area (%)', fontsize=11, color='white')
+        ax1.set_ylabel('Number of Devices', fontsize=11, color='white')
+        ax1.set_title('Distribution of Delamination', fontsize=12, color='#007acc', fontweight='bold')
+        ax1.legend(facecolor='#2b2b2b', edgecolor='white', labelcolor='white')
+        ax1.tick_params(colors='white')
+        ax1.grid(alpha=0.3, color='white')
+
+        # Scatter plot: Red vs Yellow
+        ax2.set_facecolor('#3c3f41')
+        red_b = [d.get('red', 0) for d in data_b]
+        yel_b = [d.get('yel', 0) for d in data_b]
+        severity_index = [d.get('severity_index', 1.0) for d in data_b]
+
+        scatter = ax2.scatter(red_b, yel_b, c=severity_index, cmap='hot',
+                              s=100, alpha=0.7, edgecolors='white', linewidth=1)
+        ax2.set_xlabel('Red (Severe) Delamination (%)', fontsize=11, color='white')
+        ax2.set_ylabel('Yellow (Moderate) Delamination (%)', fontsize=11, color='white')
+        ax2.set_title(f'Severity Composition ({name_b})', fontsize=12,
+                      color='#007acc', fontweight='bold')
+        ax2.tick_params(colors='white')
+        ax2.grid(alpha=0.3, color='white')
+
+        cbar = plt.colorbar(scatter, ax=ax2)
+        cbar.set_label('Severity Index', color='white')
+        cbar.ax.yaxis.set_tick_params(color='white')
+        plt.setp(plt.getp(cbar.ax.axes, 'yticklabels'), color='white')
+
+        plt.tight_layout()
+        canvas = FigureCanvasTkAgg(fig, master=chart_frame)
+        canvas.draw()
+        canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+
+    def create_cluster_analysis(self, data_a, data_b, sns, name_a, name_b):
+        """Analyze spatial clustering of defects"""
+        chart_frame = ttk.LabelFrame(self.stats_scroll_frame,
+                                     text="Defect Clustering Analysis", padding=10)
+        chart_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5), dpi=100)
+        fig.patch.set_facecolor('#2b2b2b')
+
+        # Cluster count comparison
+        ax1.set_facecolor('#3c3f41')
+        clusters_a = [d.get('cluster_count', 0) for d in data_a]
+        clusters_b = [d.get('cluster_count', 0) for d in data_b]
+
+        x = np.arange(len(sns))
+        width = 0.35
+        ax1.bar(x - width / 2, clusters_a, width, label=name_a, color='#00aaff', alpha=0.8)
+        ax1.bar(x + width / 2, clusters_b, width, label=name_b, color='#ff4444', alpha=0.8)
+        ax1.set_xlabel('Serial Number', fontsize=11, color='white')
+        ax1.set_ylabel('Number of Defect Clusters', fontsize=11, color='white')
+        ax1.set_title('Defect Cluster Count', fontsize=12, color='#007acc', fontweight='bold')
+
+        # Show every other label if too many
+        if len(sns) > 15:
+            ax1.set_xticks(x[::2])
+            ax1.set_xticklabels([sns[i] for i in range(0, len(sns), 2)], rotation=45, ha='right', color='white')
+        else:
+            ax1.set_xticks(x)
+            ax1.set_xticklabels(sns, rotation=45, ha='right', color='white')
+
+        ax1.legend(facecolor='#2b2b2b', edgecolor='white', labelcolor='white')
+        ax1.tick_params(colors='white')
+        ax1.grid(axis='y', alpha=0.3, color='white')
+
+        # Largest defect size
+        ax2.set_facecolor('#3c3f41')
+        largest_a = [d.get('largest_defect', 0) for d in data_a]
+        largest_b = [d.get('largest_defect', 0) for d in data_b]
+
+        ax2.bar(x - width / 2, largest_a, width, label=name_a, color='#00aaff', alpha=0.8)
+        ax2.bar(x + width / 2, largest_b, width, label=name_b, color='#ff4444', alpha=0.8)
+        ax2.set_xlabel('Serial Number', fontsize=11, color='white')
+        ax2.set_ylabel('Largest Single Defect (%)', fontsize=11, color='white')
+        ax2.set_title('Maximum Defect Size', fontsize=12, color='#007acc', fontweight='bold')
+
+        if len(sns) > 15:
+            ax2.set_xticks(x[::2])
+            ax2.set_xticklabels([sns[i] for i in range(0, len(sns), 2)], rotation=45, ha='right', color='white')
+        else:
+            ax2.set_xticks(x)
+            ax2.set_xticklabels(sns, rotation=45, ha='right', color='white')
+
+        ax2.legend(facecolor='#2b2b2b', edgecolor='white', labelcolor='white')
+        ax2.tick_params(colors='white')
+        ax2.grid(axis='y', alpha=0.3, color='white')
+
+        plt.tight_layout()
+        canvas = FigureCanvasTkAgg(fig, master=chart_frame)
+        canvas.draw()
+        canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+
+    def create_correlation_matrix(self, data_a, data_b, name_a, name_b):
+        """Create heatmap showing metric correlations"""
+        chart_frame = ttk.LabelFrame(self.stats_scroll_frame,
+                                     text="Metric Correlation Analysis", padding=10)
+        chart_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        # Build correlation matrix from comparison data
+        metrics_data = {
+            'Total Delam': [d.get('total_delaminated', 0) for d in data_b],
+            'Red %': [d.get('red', 0) for d in data_b],
+            'Yellow %': [d.get('yel', 0) for d in data_b],
+            'Severity Index': [d.get('severity_index', 1.0) for d in data_b],
+            'Clusters': [d.get('cluster_count', 0) for d in data_b],
+            'Largest Defect': [d.get('largest_defect', 0) for d in data_b]
+        }
+
+        df = pd.DataFrame(metrics_data)
+        corr_matrix = df.corr()
+
+        fig, ax = plt.subplots(figsize=(10, 8), dpi=100)
+        fig.patch.set_facecolor('#2b2b2b')
+        ax.set_facecolor('#3c3f41')
+
+        im = ax.imshow(corr_matrix, cmap='coolwarm', aspect='auto', vmin=-1, vmax=1)
+
+        ax.set_xticks(np.arange(len(corr_matrix.columns)))
+        ax.set_yticks(np.arange(len(corr_matrix.columns)))
+        ax.set_xticklabels(corr_matrix.columns, rotation=45, ha='right', color='white')
+        ax.set_yticklabels(corr_matrix.columns, color='white')
+        ax.set_title(f'Metric Correlations ({name_b})', fontsize=14,
+                     color='#007acc', fontweight='bold', pad=20)
+
+        # Add correlation values
+        for i in range(len(corr_matrix.columns)):
+            for j in range(len(corr_matrix.columns)):
+                text = ax.text(j, i, f'{corr_matrix.iloc[i, j]:.2f}',
+                               ha="center", va="center", color="white", fontweight='bold')
+
+        cbar = plt.colorbar(im, ax=ax)
+        cbar.set_label('Correlation Coefficient', color='white')
+        cbar.ax.yaxis.set_tick_params(color='white')
+        plt.setp(plt.getp(cbar.ax.axes, 'yticklabels'), color='white')
+
+        plt.tight_layout()
+        canvas = FigureCanvasTkAgg(fig, master=chart_frame)
+        canvas.draw()
+        canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+
+    def create_progression_analysis(self, name_a, name_b):
+        """Create multi-stage progression analysis if 3+ stages exist"""
+        if len(self.available_stages) < 3:
+            return  # Skip if not enough stages
+
+        chart_frame = ttk.LabelFrame(self.stats_scroll_frame,
+                                     text="Multi-Stage Progression Analysis", padding=10)
+        chart_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6), dpi=100)
+        fig.patch.set_facecolor('#2b2b2b')
+
+        # Get all stages in sequence order
+        sorted_stages = sorted([(s, self.stage_data[s]) for s in self.available_stages],
+                               key=lambda x: x[1].get('sequence', 999))
+
+        stage_names = [s[0] for s in sorted_stages]
+
+        # Plot 1: Average severity progression
+        ax1.set_facecolor('#3c3f41')
+        avg_scores = []
+
+        for stage_name in stage_names:
+            stage_data = self.stage_data[stage_name]['data']
+            scores = [d.get('score', 0) for d in stage_data.values()]
+            avg_scores.append(np.mean(scores) if scores else 0)
+
+        ax1.plot(range(len(stage_names)), avg_scores, marker='o', linewidth=3,
+                 color='#ff4444', markersize=10, label='Avg Severity')
+        ax1.fill_between(range(len(stage_names)), avg_scores, alpha=0.3, color='#ff4444')
+
+        # Add trend prediction (linear regression)
+        stage_indices = list(range(len(avg_scores)))
+        lin_trend = self.trend_predictor.predict_linear(stage_indices, avg_scores, n_future=2)
+
+        if lin_trend:
+            # Plot fitted line
+            ax1.plot(stage_indices, lin_trend['current_fit'],
+                     linestyle='--', color='#00ffff', linewidth=2,
+                     label=f"Linear Trend (R²={lin_trend['r_squared']:.3f})")
+
+            # Plot predictions
+            for fut_idx, fut_val in lin_trend['predictions']:
+                ax1.plot(fut_idx, fut_val, marker='x', color='#00ffff',
+                         markersize=12, markeredgewidth=3)
+                ax1.text(fut_idx, fut_val + 2, f'{fut_val:.1f}',
+                         ha='center', color='#00ffff', fontsize=9, fontweight='bold')
+
+            # Add prediction label
+            if lin_trend['predictions']:
+                next_stage = len(stage_names)
+                ax1.axvline(x=next_stage - 0.5, color='white',
+                            linestyle=':', alpha=0.5, linewidth=1)
+                ax1.text(next_stage - 0.25, ax1.get_ylim()[1] * 0.95,
+                         'Forecast →', rotation=90, va='top',
+                         color='#00ffff', fontsize=8)
+
+        # Try ARIMA if available
+        arima_trend = self.trend_predictor.predict_arima(avg_scores, n_future=2)
+        if arima_trend:
+            base_idx = len(avg_scores)
+            for i, y in enumerate(arima_trend['predictions']):
+                lower = arima_trend['conf_lower'][i]
+                upper = arima_trend['conf_upper'][i]
+                ax1.errorbar(base_idx + i, y,
+                             yerr=[[y - lower], [upper - y]],
+                             fmt='s', color='#ffaa00', ecolor='#ffaa00',
+                             markersize=8, capsize=5, label='ARIMA' if i == 0 else '')
+
+        ax1.set_xlabel('Stage', fontsize=12, color='white')
+        ax1.set_ylabel('Average Severity Score', fontsize=12, color='white')
+        ax1.set_title('Delamination Progression Over Stages', fontsize=14,
+                      color='#007acc', fontweight='bold')
+        ax1.set_xticks(range(len(stage_names)))
+        ax1.set_xticklabels(stage_names, rotation=45, ha='right', color='white')
+        ax1.tick_params(colors='white')
+        ax1.grid(alpha=0.3, color='white')
+        ax1.legend(facecolor='#2b2b2b', edgecolor='white', labelcolor='white')
+
+        # Plot 2: Degradation rate between stages
+        ax2.set_facecolor('#3c3f41')
+
+        if len(avg_scores) > 1:
+            deltas = [avg_scores[i + 1] - avg_scores[i] for i in range(len(avg_scores) - 1)]
+            stage_transitions = [f"{stage_names[i]}\n→\n{stage_names[i + 1]}"
+                                 for i in range(len(stage_names) - 1)]
+
+            colors = ['#ff4444' if d > 2 else '#ffaa44' if d > 0 else '#00ff00' for d in deltas]
+            bars = ax2.bar(range(len(deltas)), deltas, color=colors, alpha=0.85, width=0.6)
+
+            ax2.axhline(y=0, color='white', linestyle='--', linewidth=1, alpha=0.5)
+            ax2.set_xlabel('Stage Transition', fontsize=12, color='white')
+            ax2.set_ylabel('Change in Avg Severity', fontsize=12, color='white')
+            ax2.set_title('Degradation Rate Between Stages', fontsize=14,
+                          color='#007acc', fontweight='bold')
+            ax2.set_xticks(range(len(deltas)))
+            ax2.set_xticklabels(stage_transitions, color='white', fontsize=9)
+            ax2.tick_params(colors='white')
+            ax2.grid(axis='y', alpha=0.3, color='white')
+
+            # Add value labels
+            for i, (bar, delta) in enumerate(zip(bars, deltas)):
+                height = bar.get_height()
+                ax2.text(bar.get_x() + bar.get_width() / 2, height,
+                         f'{delta:+.2f}', ha='center', va='bottom' if delta > 0 else 'top',
+                         color='white', fontweight='bold', fontsize=10)
+
+        plt.tight_layout()
+        canvas_widget = FigureCanvasTkAgg(fig, master=chart_frame)
+        canvas_widget.draw()
+        canvas_widget.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+
+        from matplotlib.backends.backend_tkagg import NavigationToolbar2Tk
+        toolbar = NavigationToolbar2Tk(canvas_widget, chart_frame)
+        toolbar.update()
+
+    def create_defect_classification_panel(self, sns, stage_name):
+        """Display K-means defect classification results."""
+        if not hasattr(self, 'classification_result') or not self.classification_result:
+            return
+
+        frame = ttk.LabelFrame(self.stats_scroll_frame,
+                               text=f"Defect Classification Analysis ({stage_name})",
+                               padding=15)
+        frame.pack(fill=tk.BOTH, expand=False, padx=10, pady=10)
+
+        # Count per cluster
+        cluster_counts = {}
+        for sn in sns:
+            if sn in self.classification_result:
+                cluster_id, cluster_label = self.classification_result[sn]
+                cluster_counts[cluster_label] = cluster_counts.get(cluster_label, 0) + 1
+
+        colors = self.defect_classifier.get_cluster_colors()
+
+        # Create visualization
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5), dpi=100)
+        fig.patch.set_facecolor('#2b2b2b')
+
+        # Bar chart
+        ax1.set_facecolor('#3c3f41')
+        labels = list(cluster_counts.keys())
+        counts = list(cluster_counts.values())
+        bar_colors = [colors.get(lbl, '#888888') for lbl in labels]
+
+        bars = ax1.bar(range(len(labels)), counts, color=bar_colors, alpha=0.8, edgecolor='white')
+        ax1.set_xticks(range(len(labels)))
+        ax1.set_xticklabels(labels, rotation=45, ha='right', color='white')
+        ax1.set_ylabel('Number of Devices', fontsize=12, color='white')
+        ax1.set_title('Defect Class Distribution', fontsize=14,
+                      color='#007acc', fontweight='bold')
+        ax1.tick_params(colors='white')
+        ax1.grid(axis='y', alpha=0.3, color='white')
+
+        for bar, count in zip(bars, counts):
+            height = bar.get_height()
+            ax1.text(bar.get_x() + bar.get_width() / 2., height,
+                     f'{int(count)}\n({count / len(sns) * 100:.1f}%)',
+                     ha='center', va='bottom', color='white', fontsize=10, fontweight='bold')
+
+        # Scatter plot: severity vs total delamination colored by cluster
+        ax2.set_facecolor('#3c3f41')
+        for cluster_label in cluster_counts.keys():
+            cluster_sns = [sn for sn in sns
+                           if sn in self.classification_result
+                           and self.classification_result[sn][1] == cluster_label]
+
+            scores = []
+            totals = []
+            for sn in cluster_sns:
+                if sn in self.stage_data[stage_name]['data']:
+                    d = self.stage_data[stage_name]['data'][sn]
+                    scores.append(d.get('score', 0))
+                    totals.append(d.get('total_delaminated', 0))
+
+            if scores:
+                ax2.scatter(totals, scores,
+                            label=cluster_label,
+                            color=colors.get(cluster_label, '#888888'),
+                            s=100, alpha=0.7, edgecolors='white', linewidth=1)
+
+        ax2.set_xlabel('Total Delaminated Area (%)', fontsize=11, color='white')
+        ax2.set_ylabel('Composite Severity Score', fontsize=11, color='white')
+        ax2.set_title('Defect Classes in Feature Space', fontsize=12,
+                      color='#007acc', fontweight='bold')
+        ax2.legend(facecolor='#2b2b2b', edgecolor='white', labelcolor='white',
+                   loc='upper left', fontsize=9)
+        ax2.tick_params(colors='white')
+        ax2.grid(alpha=0.3, color='white')
+
+        plt.tight_layout()
+        canvas = FigureCanvasTkAgg(fig, master=frame)
+        canvas.draw()
+        canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+        toolbar = NavigationToolbar2Tk(canvas, frame)
+        toolbar.update()
+
+    def create_anomaly_detection_panel(self, sns):
+        """Display anomaly detection results with statistical context."""
+        if not hasattr(self, 'anomaly_info') or not self.anomaly_info:
+            return
+
+        frame = ttk.LabelFrame(self.stats_scroll_frame,
+                               text="Anomaly Detection - Unusual Degradation Patterns",
+                               padding=15)
+        frame.pack(fill=tk.BOTH, expand=False, padx=10, pady=10)
+
+        # Count anomalies
+        anomalies = [sn for sn, info in self.anomaly_info.items()
+                     if info.get('is_anomaly', False)]
+
+        # Summary cards
+        summary_frame = ttk.Frame(frame)
+        summary_frame.pack(fill=tk.X, pady=10)
+
+        # Normal devices
+        normal_count = len(sns) - len(anomalies)
+        card1 = tk.Frame(summary_frame, bg='#2b2b2b', relief=tk.RAISED, bd=2)
+        card1.pack(side=tk.LEFT, padx=10, fill=tk.BOTH, expand=True)
+        tk.Label(card1, text="Normal Devices", font=("Segoe UI", 10, "bold"),
+                 bg='#2b2b2b', fg='white', pady=5).pack()
+        tk.Label(card1, text=str(normal_count), font=("Segoe UI", 20, "bold"),
+                 bg='#2b2b2b', fg='#00ff00', pady=5).pack()
+        tk.Label(card1, text=f"{normal_count / len(sns) * 100:.1f}%",
+                 font=("Segoe UI", 9), bg='#2b2b2b', fg='#00ff00').pack()
+
+        # Anomalous devices
+        card2 = tk.Frame(summary_frame, bg='#2b2b2b', relief=tk.RAISED, bd=2)
+        card2.pack(side=tk.LEFT, padx=10, fill=tk.BOTH, expand=True)
+        tk.Label(card2, text="⚠ Anomalies Detected", font=("Segoe UI", 10, "bold"),
+                 bg='#2b2b2b', fg='white', pady=5).pack()
+        tk.Label(card2, text=str(len(anomalies)), font=("Segoe UI", 20, "bold"),
+                 bg='#2b2b2b', fg='#ff4444', pady=5).pack()
+        tk.Label(card2, text=f"{len(anomalies) / len(sns) * 100:.1f}%",
+                 font=("Segoe UI", 9), bg='#2b2b2b', fg='#ff4444').pack()
+
+        if len(anomalies) == 0:
+            tk.Label(frame, text="✓ No anomalies detected - all devices show expected progression",
+                     font=("Segoe UI", 11), fg='#00ff00', bg='#2b2b2b').pack(pady=20)
+            return
+
+        # List anomalous devices
+        list_frame = ttk.LabelFrame(frame, text="Flagged Devices", padding=10)
+        list_frame.pack(fill=tk.BOTH, expand=True, pady=10)
+
+        # Table header
+        header_frame = ttk.Frame(list_frame)
+        header_frame.pack(fill=tk.X)
+        tk.Label(header_frame, text="Serial #", font=("Segoe UI", 10, "bold"),
+                 bg='#007acc', fg='white', width=12, relief=tk.RIDGE).pack(side=tk.LEFT, padx=1)
+        tk.Label(header_frame, text="Z-Score", font=("Segoe UI", 10, "bold"),
+                 bg='#007acc', fg='white', width=10, relief=tk.RIDGE).pack(side=tk.LEFT, padx=1)
+        tk.Label(header_frame, text="Total Delta", font=("Segoe UI", 10, "bold"),
+                 bg='#007acc', fg='white', width=12, relief=tk.RIDGE).pack(side=tk.LEFT, padx=1)
+        tk.Label(header_frame, text="Reason", font=("Segoe UI", 10, "bold"),
+                 bg='#007acc', fg='white', width=45, relief=tk.RIDGE).pack(side=tk.LEFT, padx=1)
+
+        # Scrollable list
+        canvas = tk.Canvas(list_frame, height=200, bg='#2b2b2b')
+        scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=canvas.yview)
+        scroll_frame = ttk.Frame(canvas)
+
+        scroll_frame.bind("<Configure>",
+                          lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+
+        canvas.create_window((0, 0), window=scroll_frame, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+
+        # Populate rows
+        for sn in sorted(anomalies):
+            info = self.anomaly_info[sn]
+            row = ttk.Frame(scroll_frame)
+            row.pack(fill=tk.X, pady=1)
+
+            bg = '#3c3f41'
+            tk.Label(row, text=sn, bg=bg, fg='white', width=12,
+                     font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=1)
+            tk.Label(row, text=f"{info['z_score']:.2f}", bg=bg, fg='#ffaa00', width=10,
+                     font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=1)
+            tk.Label(row, text=f"{info['overall_delta']:+.1f}", bg=bg, fg='#ff8844', width=12,
+                     font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=1)
+            tk.Label(row, text=info['reason'], bg=bg, fg='#ff4444', width=45,
+                     font=("Segoe UI", 9), anchor='w').pack(side=tk.LEFT, padx=1)
+
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+    def create_inactive_devices_panel(self, name_a, name_b):
+        """Display summary of devices excluded due to inactive status."""
+        if not hasattr(self, 'inactive_devices') or not self.inactive_devices:
+            return
+
+        frame = ttk.LabelFrame(self.stats_scroll_frame,
+                               text="⚠ Inactive/Omitted Devices",
+                               padding=15)
+        frame.pack(fill=tk.BOTH, expand=False, padx=10, pady=10)
+
+        # Calculate counts
+        total_inactive = len(self.inactive_devices)
+        inactive_both = sum(1 for d in self.inactive_devices
+                            if not d['baseline_active'] and not d['comparison_active'])
+        newly_added = sum(1 for d in self.inactive_devices
+                          if not d['baseline_active'] and d['comparison_active'])
+        removed = sum(1 for d in self.inactive_devices
+                      if d['baseline_active'] and not d['comparison_active'])
+
+        # Summary header
+        summary = tk.Frame(frame, bg='#2b2b2b')
+        summary.pack(fill=tk.X, pady=10)
+
+        tk.Label(summary,
+                 text=f"ℹ {total_inactive} device(s) excluded from comparison analysis",
+                 font=("Segoe UI", 11, "bold"), fg='#ffaa00', bg='#2b2b2b').pack(anchor='w')
+
+        tk.Label(summary,
+                 text="These devices were unchecked in 'Check Active Devices' and are not anomalies",
+                 font=("Segoe UI", 9), fg='#888888', bg='#2b2b2b').pack(anchor='w', padx=20)
+
+        # Breakdown cards
+        cards_frame = tk.Frame(frame, bg='#2b2b2b')
+        cards_frame.pack(fill=tk.X, pady=10)
+
+        if inactive_both > 0:
+            card = tk.Frame(cards_frame, bg='#3c3f41', relief=tk.RAISED, bd=2)
+            card.pack(side=tk.LEFT, padx=5, fill=tk.BOTH, expand=True)
+            tk.Label(card, text="Inactive in Both", font=("Segoe UI", 9, "bold"),
+                     bg='#3c3f41', fg='white').pack(pady=5)
+            tk.Label(card, text=str(inactive_both), font=("Segoe UI", 16, "bold"),
+                     bg='#3c3f41', fg='#888888').pack()
+
+        if newly_added > 0:
+            card = tk.Frame(cards_frame, bg='#3c3f41', relief=tk.RAISED, bd=2)
+            card.pack(side=tk.LEFT, padx=5, fill=tk.BOTH, expand=True)
+            tk.Label(card, text=f"Added in {name_b}", font=("Segoe UI", 9, "bold"),
+                     bg='#3c3f41', fg='white').pack(pady=5)
+            tk.Label(card, text=str(newly_added), font=("Segoe UI", 16, "bold"),
+                     bg='#3c3f41', fg='#00aaff').pack()
+
+        if removed > 0:
+            card = tk.Frame(cards_frame, bg='#3c3f41', relief=tk.RAISED, bd=2)
+            card.pack(side=tk.LEFT, padx=5, fill=tk.BOTH, expand=True)
+            tk.Label(card, text=f"Removed from {name_b}", font=("Segoe UI", 9, "bold"),
+                     bg='#3c3f41', fg='white').pack(pady=5)
+            tk.Label(card, text=str(removed), font=("Segoe UI", 16, "bold"),
+                     bg='#3c3f41', fg='#ffaa00').pack()
+
+        # Device list (if reasonable number)
+        if total_inactive <= 15:
+            devices_str = ", ".join([d['sn'] for d in self.inactive_devices])
+            tk.Label(frame,
+                     text=f"Devices: {devices_str}",
+                     font=("Segoe UI", 9), fg='white', bg='#2b2b2b',
+                     wraplength=900, justify='left').pack(anchor='w', pady=10)
+
+    def create_spatial_heatmap_panel(self, stage_name, metric='score'):
+        """Generate 5x5 spatial heatmap for selected metric."""
+        if stage_name not in self.stage_data:
+            return
+
+        stage = self.stage_data[stage_name]
+        data = stage['data']
+
+        # Build boxes_data with metric values
+        # Note: You'll need to store 'index' in your CSV export for this to work
+        # For now, we'll try to infer from SN pattern or skip if not available
+        boxes_data = []
+        for sn, d in data.items():
+            # Try to get index from data (add this to your export_bundle CSV)
+            idx = d.get('index', None)
+            if idx is None:
+                # Try to parse from SN if format is "SN{num}"
+                try:
+                    if sn.startswith('SN'):
+                        idx = int(sn[2:]) - 1  # Assuming SN1, SN2, etc.
+                    else:
+                        continue
+                except:
+                    continue
+
+            boxes_data.append({
+                'index': idx,
+                metric: d.get(metric, 0)
+            })
+
+        if not boxes_data:
+            return
+
+        # Build matrix
+        matrix = SpatialHeatmap.build_grid_matrix(boxes_data, metric=metric, grid_size=5)
+
+        # Create visualization
+        frame = ttk.LabelFrame(self.stats_scroll_frame,
+                               text=f"Spatial Distribution: {metric.replace('_', ' ').title()} ({stage_name})",
+                               padding=10)
+        frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        fig, ax = plt.subplots(figsize=(6, 5), dpi=100)
+        fig.patch.set_facecolor('#2b2b2b')
+        ax.set_facecolor('#3c3f41')
+
+        # Choose colormap based on metric
+        cmap = 'hot' if metric in ['score', 'red', 'severity_index'] else 'YlOrRd'
+
+        im = SpatialHeatmap.plot_heatmap(ax, matrix,
+                                         f"{metric.replace('_', ' ').title()} per Grid Cell",
+                                         cmap=cmap, show_values=True)
+
+        cbar = fig.colorbar(im, ax=ax)
+        cbar.set_label(metric.replace('_', ' ').title(), color='white', fontsize=10)
+        cbar.ax.yaxis.set_tick_params(color='white')
+        plt.setp(plt.getp(cbar.ax.axes, 'yticklabels'), color='white')
+
+        plt.tight_layout()
+        canvas = FigureCanvasTkAgg(fig, master=frame)
+        canvas.draw()
+        canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+        toolbar = NavigationToolbar2Tk(canvas, frame)
+        toolbar.update()
+
+
+# --- MAIN APP ---
+class CSAMAnalyzerV26:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("CSAM Master Tool v26 (Datalog Edition)")
+        self.root.state('zoomed')
+        self.root.configure(bg="#2b2b2b")
+        setup_styles()
+
+        self.cv_image = None
+        self.scale_factor = 1.0
+
+        # --- DYNAMIC GRID SETTINGS ---
+        self.grid_rows = 5
+        self.grid_cols = 5
+        self.imported_stages = {}
+
+        # Initialize Grid
+        self.reset_grid(self.grid_rows, self.grid_cols)
+
+        self.selected_box_index = None
+        self.drag_data = {"x": 0, "y": 0}
+        self.show_debug = tk.BooleanVar(value=True)
+        self.debug_data = []
+        self.params = {"Box Width": 80, "Box Height": 60, "Min Brightness": 30, "Min Confidence": 0.60,
+                       "Saturation Thresh": 60}
+        self.sliders = {}
+
+        # UI
+        main_pane = tk.PanedWindow(root, orient=tk.HORIZONTAL, bg="#2b2b2b", sashwidth=4)
+        main_pane.pack(fill=tk.BOTH, expand=True)
+        self.panel = ttk.Frame(main_pane, padding=15);
+        main_pane.add(self.panel, width=400)
+
+        self.canvas_frame = ttk.Frame(main_pane)
+        main_pane.add(self.canvas_frame, stretch="always")
+
+        right_pane = tk.PanedWindow(self.canvas_frame, orient=tk.HORIZONTAL,
+                                    bg="#2b2b2b", sashwidth=3)
+        right_pane.pack(fill=tk.BOTH, expand=True)
+
+        image_container = ttk.Frame(right_pane)
+        right_pane.add(image_container, width=600, stretch="always")
+        self.image_container = image_container
+
+        analytics_container = ttk.Frame(right_pane, relief=tk.RIDGE, borderwidth=1)
+        right_pane.add(analytics_container, width=400)
+
+        # --- ANALYTICS PANEL ---
+        analytics_header = ttk.Frame(analytics_container, padding=8)
+        analytics_header.pack(fill=tk.X)
+
+        ttk.Label(analytics_header, text="📈 Real-Time Analysis",
+                  font=("Segoe UI", 12, "bold"), foreground="#007acc").pack(anchor='w')
+        ttk.Label(analytics_header, text="Defect distribution updated after each analysis run",
+                  font=("Segoe UI", 8), foreground="#888888").pack(anchor='w')
+
+        self.analytics_fig, self.analytics_ax = plt.subplots(figsize=(4.5, 5), dpi=90)
+        self.analytics_fig.patch.set_facecolor('#2b2b2b')
+        self.analytics_ax.set_facecolor('#3c3f41')
+        self.analytics_colorbar = None  # Track colorbar
+
+        self.analytics_canvas = FigureCanvasTkAgg(self.analytics_fig, master=analytics_container)
+        self.analytics_canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+        self.init_empty_chart()
+
+        # --- LEFT PANEL CONTROLS ---
+        ttk.Label(self.panel, text="CSAM ANALYTICS", font=("Segoe UI", 18, "bold"), foreground="#007acc").pack(
+            anchor="w", pady=(0, 20))
+
+        # 1. Setup
+        l = ttk.Labelframe(self.panel, text="1. Live Analysis Setup", padding=10);
+        l.pack(fill=tk.X, pady=5)
+        f1 = ttk.Frame(l);
+        f1.pack(fill=tk.X)
+        ttk.Label(f1, text="Stage Name:").pack(side=tk.LEFT)
+
+        self.stage_var = tk.StringVar(value="Initial")
+        # --- CHANGED: Dropdown Menu ---
+        self.stage_cb = ttk.Combobox(f1, textvariable=self.stage_var,
+                                     values=("Initial", "Interim", "Final"),
+                                     state="normal", width=15)
+        self.stage_cb.pack(side=tk.RIGHT, fill=tk.X, expand=True)
+
+        ttk.Button(l, text="📂 Load Current Image", command=self.load_image).pack(fill=tk.X, pady=(5, 0))
+
+        # 2. Grid
+        l = ttk.Labelframe(self.panel, text="2. Grid Configuration", padding=10);
+        l.pack(fill=tk.X, pady=5)
+
+        # New Dynamic Grid Controls
+        f_grid = ttk.Frame(l)
+        f_grid.pack(fill=tk.X, pady=5)
+        ttk.Label(f_grid, text="Rows:").pack(side=tk.LEFT)
+        self.entry_rows = ttk.Entry(f_grid, width=5)
+        self.entry_rows.insert(0, "5")
+        self.entry_rows.pack(side=tk.LEFT, padx=5)
+
+        ttk.Label(f_grid, text="Cols:").pack(side=tk.LEFT)
+        self.entry_cols = ttk.Entry(f_grid, width=5)
+        self.entry_cols.insert(0, "5")
+        self.entry_cols.pack(side=tk.LEFT, padx=5)
+
+        ttk.Button(f_grid, text="Update Grid", command=self.apply_grid_settings).pack(side=tk.RIGHT)
+
+        f3 = ttk.Frame(l);
+        f3.pack(fill=tk.X, pady=5)
+        ttk.Label(f3, text="Start SN:").pack(side=tk.LEFT)
+        self.start_sn_entry = ttk.Entry(f3, width=8);
+        self.start_sn_entry.insert(0, "1");
+        self.start_sn_entry.pack(side=tk.LEFT, padx=5)
+
+        self.create_slider(l, "Box Width", 10, 300, 80)
+        self.create_slider(l, "Box Height", 10, 300, 60)
+        ttk.Button(l, text="Check Active Devices", command=self.open_checklist).pack(fill=tk.X, pady=5)
+
+        # 3. Smart Alignment
+        l = ttk.LabelFrame(self.panel, text="3. Smart Alignment", padding=10)
+        l.pack(fill=tk.X, pady=5)
+        ttk.Button(l, text="🔬 Run Analysis", command=self.run_analysis, style="Accent.TButton").pack(fill=tk.X, pady=2)
+        ttk.Button(l, text="📐 Auto-Align All Boxes", command=self.crawler).pack(fill=tk.X, pady=2)
+
+        # 4. Comparative
+        l = ttk.Labelframe(self.panel, text="4. Comparative Analytics", padding=10);
+        l.pack(fill=tk.X, pady=5)
+        self.create_slider(l, "Saturation Thresh", 0, 255, 60)
+        ttk.Button(l, text="➕ Import Stage (Folder)", command=self.add_comparison_stage).pack(fill=tk.X, pady=2)
+        self.lst_stages = tk.Listbox(l, height=4, bg="#3c3f41", fg="white", borderwidth=0)
+        self.lst_stages.pack(fill=tk.X, pady=2)
+        ttk.Button(l, text="📁 Import Multiple Stages", command=self.add_multiple_stages).pack(fill=tk.X, pady=2)
+        ttk.Button(l, text="⚙️ Manage Stage Order", command=self.open_stage_manager).pack(fill=tk.X, pady=2)
+        ttk.Button(l, text="🔍 Open Comparison Deck", command=self.open_dashboard, style="Accent.TButton").pack(
+            fill=tk.X, pady=5)
+
+        # 5. Export
+        l = ttk.Labelframe(self.panel, text="5. Export", padding=10);
+        l.pack(fill=tk.X, pady=5)
+        ttk.Button(l, text="Export Project Bundle", command=self.export_bundle).pack(fill=tk.X)
+
+        self.canvas = tk.Canvas(self.image_container, bg="#222")
+        self.canvas.pack(fill=tk.BOTH, expand=True)
+        self.canvas.bind("<ButtonPress-1>", self.on_down);
+        self.canvas.bind("<B1-Motion>", self.on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self.on_up);
+        self.canvas.bind("<Button-3>", self.on_rclick)
+        self.canvas.bind("<Configure>", lambda e: self.redraw())
+
+    def reset_grid(self, rows, cols):
+        """Rebuild the box list based on new dimensions"""
+        self.grid_rows = rows
+        self.grid_cols = cols
+        self.boxes = []
+        self.active_mask = [True] * (rows * cols)
+
+        # Default positioning (avoid crash if no image loaded yet)
+        start_x, start_y = 50, 50
+        spacing_x, spacing_y = 100, 80
+
+        for r in range(rows):
+            for c in range(cols):
+                idx = r * cols + c
+                self.boxes.append({
+                    'index': idx, 'r': r, 'c': c,
+                    'x': start_x + c * spacing_x,
+                    'y': start_y + r * spacing_y,
+                    'locked': False,
+                    'result': {}
+                })
+
+        # If image is loaded, reposition intelligently
+        if self.cv_image is not None:
+            h, w = self.cv_image.shape[:2]
+            # Set First Box (Top-Left)
+            self.boxes[0]['x'], self.boxes[0]['y'] = w * 0.1, h * 0.1
+            # Set Last Box (Bottom-Right)
+            last_idx = len(self.boxes) - 1
+            self.boxes[last_idx]['x'], self.boxes[last_idx]['y'] = w * 0.8, h * 0.8
+            self._internal_interpolate()
+
+    def apply_grid_settings(self):
+        """Callback for the 'Update Grid' button"""
+        try:
+            r = int(self.entry_rows.get())
+            c = int(self.entry_cols.get())
+            if r < 1 or c < 1: raise ValueError
+            self.reset_grid(r, c)
+            self.redraw()
+        except ValueError:
+            messagebox.showerror("Error", "Rows and Cols must be positive integers.")
+
+    def _internal_interpolate(self):
+        """Interpolate positions between first and last box based on grid size"""
+        if not self.boxes: return
+
+        b_first = self.boxes[0]
+        b_last = self.boxes[-1]
+
+        # Calculate steps
+        cols_step = self.grid_cols - 1 if self.grid_cols > 1 else 1
+        rows_step = self.grid_rows - 1 if self.grid_rows > 1 else 1
+
+        dx = (b_last['x'] - b_first['x']) / cols_step
+        dy = (b_last['y'] - b_first['y']) / rows_step
+
+        for b in self.boxes:
+            # Skip first, last, and manually locked boxes
+            if b['index'] == 0 or b['index'] == len(self.boxes) - 1 or b['locked']:
+                continue
+
+            b['x'] = b_first['x'] + b['c'] * dx
+            b['y'] = b_first['y'] + b['r'] * dy
+        self.redraw()
+
+    def init_empty_chart(self):
+        self.analytics_ax.clear()
+        self.analytics_ax.set_xlabel('Red Area (%)', fontsize=9, color='white')
+        self.analytics_ax.set_ylabel('Yellow Area (%)', fontsize=9, color='white')
+        self.analytics_ax.set_title('Awaiting Analysis...', fontsize=10, color='#007acc')
+        self.analytics_ax.tick_params(colors='white', labelsize=8)
+        self.analytics_ax.text(0.5, 0.5, 'Run Analysis to View Data',
+                               ha='center', va='center', transform=self.analytics_ax.transAxes,
+                               fontsize=11, color='#888888', style='italic')
+        self.analytics_canvas.draw()
+
+    # --- FIX 2: FIXED ANALYTICS CHART UPDATE ---
+    def update_analytics_chart(self):
+        """Update the real-time analytics scatter plot with complete layout reset"""
+        # 1. Clear the entire figure to strictly reset layout and prevent shrinking
+        self.analytics_fig.clear()
+
+        # 2. Re-add the subplot freshly
+        self.analytics_ax = self.analytics_fig.add_subplot(111)
+        self.analytics_colorbar = None
+
+        # Collect data
+        red_values = []
+        yellow_values = []
+        serial_numbers = []
+
+        try:
+            start_sn = int(self.start_sn_entry.get())
+        except:
+            start_sn = 1
+
+        for b in self.boxes:
+            if not self.active_mask[b['index']]:
+                continue
+
+            # --- FIX: Changed 'box' to 'b' here ---
+            if 'result' in b and 'red' in b['result']:
+                sn = f"SN{start_sn + b['index']}"
+                red_values.append(b['result']['red'])
+                yellow_values.append(b['result']['yel'])
+                serial_numbers.append(sn)
+
+        if len(red_values) > 0:
+            # Create scatter plot
+            scatter = self.analytics_ax.scatter(red_values, yellow_values,
+                                                c=red_values, cmap='YlOrRd',
+                                                s=120, alpha=0.75, edgecolors='white', linewidth=1.5)
+
+            # Add serial number labels
+            for i, sn in enumerate(serial_numbers):
+                self.analytics_ax.annotate(sn, (red_values[i], yellow_values[i]),
+                                           xytext=(5, 5), textcoords='offset points',
+                                           fontsize=7, color='white', fontweight='bold',
+                                           bbox=dict(boxstyle='round,pad=0.3',
+                                                     facecolor='#2b2b2b', alpha=0.8, edgecolor='none'))
+
+            # Add new colorbar (safe because we cleared the figure first)
+            self.analytics_colorbar = self.analytics_fig.colorbar(scatter, ax=self.analytics_ax,
+                                                                  pad=0.02, fraction=0.046)
+            self.analytics_colorbar.set_label('Red Area (%)', color='white', fontsize=8)
+            self.analytics_colorbar.ax.yaxis.set_tick_params(color='white', labelsize=7)
+            plt.setp(plt.getp(self.analytics_colorbar.ax.axes, 'yticklabels'), color='white')
+
+            self.analytics_ax.set_title(f'Defect Distribution ({len(serial_numbers)} devices)',
+                                        fontsize=10, color='#007acc', fontweight='bold')
+            self.analytics_ax.grid(alpha=0.3, color='white', linestyle='--')
+        else:
+            # Empty State
+            self.analytics_ax.text(0.5, 0.5, 'Run Analysis to View Data',
+                                   ha='center', va='center', transform=self.analytics_ax.transAxes,
+                                   fontsize=11, color='#888888', style='italic')
+            self.analytics_ax.set_title('Awaiting Analysis...', fontsize=10, color='#007acc')
+
+        # Styling
+        self.analytics_ax.set_facecolor('#3c3f41')
+        self.analytics_ax.set_xlabel('Red Area (%)', fontsize=9, color='white')
+        self.analytics_ax.set_ylabel('Yellow Area (%)', fontsize=9, color='white')
+        self.analytics_ax.tick_params(colors='white', labelsize=8)
+
+        # Set limits if data exists
+        if red_values: self.analytics_ax.set_xlim(left=-2, right=max(red_values) + 5)
+        if yellow_values: self.analytics_ax.set_ylim(bottom=-2, top=max(yellow_values) + 5)
+
+        self.analytics_canvas.draw()
+
+    # --- UPDATED HELPER FUNCTIONS FOR DYNAMIC GRID ---
+    def crawler(self):
+        if self.cv_image is None: return
+        sn1 = self.boxes[0]
+        # Safety check for image bounds
+        if sn1['x'] + self.params["Box Width"] > self.cv_image.shape[1] or \
+                sn1['y'] + self.params["Box Height"] > self.cv_image.shape[0]:
+            return
+
+        tmpl = self.cv_image[int(sn1['y']):int(sn1['y'] + self.params["Box Height"]),
+               int(sn1['x']):int(sn1['x'] + self.params["Box Width"])]
+
+        res = cv2.matchTemplate(self.cv_image, tmpl, cv2.TM_CCOEFF_NORMED)
+        dx, dy = 0, 0
+        self._internal_interpolate()
+
+        # Iterate over dynamic range
+        for i in range(len(self.boxes)):
+            b = self.boxes[i]
+            if not self.active_mask[i] or b['locked']: continue
+            tx, ty = int(b['x'] + dx), int(b['y'] + dy)
+
+            # Bounds check for ROI
+            if ty < 50 or tx < 50: continue
+
+            roi = res[max(0, ty - 50):min(res.shape[0], ty + 50), max(0, tx - 50):min(res.shape[1], tx + 50)]
+            if roi.size == 0: continue
+            _, mv, _, ml = cv2.minMaxLoc(roi)
+            fx, fy = ml[0] + max(0, tx - 50), ml[1] + max(0, ty - 50)
+            im_roi = self.cv_image[fy:fy + int(self.params["Box Height"]), fx:fx + int(self.params["Box Width"])]
+
+            if im_roi.size == 0: continue
+
+            brit = np.mean(cv2.cvtColor(im_roi, cv2.COLOR_BGR2GRAY))
+            if mv > self.params["Min Confidence"] and brit > self.params["Min Brightness"]:
+                b['x'], b['y'] = fx, fy
+                dx += (fx - tx) * 0.5;
+                dy += (fy - ty) * 0.5
+        self.run_analysis();
+        self.redraw()
+
+    def open_checklist(self):
+        popup = tk.Toplevel(self.root);
+        popup.geometry("600x600")
+        popup.title(f"Active Devices ({self.grid_rows}x{self.grid_cols})")
+
+        try:
+            s0 = int(self.start_sn_entry.get())
+        except:
+            s0 = 1
+
+        cv = tk.Canvas(popup);
+        sb = ttk.Scrollbar(popup, command=cv.yview)
+        sf = ttk.Frame(cv);
+        sf.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+        cv.create_window((0, 0), window=sf, anchor="nw");
+        cv.configure(yscrollcommand=sb.set)
+        cv.pack(side="left", fill="both", expand=True);
+        sb.pack(side="right", fill="y")
+
+        pv = []
+        for i in range(len(self.boxes)):
+            v = tk.BooleanVar(value=self.active_mask[i]);
+            pv.append(v)
+            # Use dynamic column count for grid layout
+            r_pos = i // self.grid_cols
+            c_pos = i % self.grid_cols
+            ttk.Checkbutton(sf, text=f"SN{s0 + i}", variable=v).grid(row=r_pos, column=c_pos, padx=10, pady=5)
+
+        def save():
+            for i, v in enumerate(pv): self.active_mask[i] = v.get()
+            self.redraw();
+            popup.destroy()
+
+        ttk.Button(popup, text="Apply Changes", command=save).pack(pady=10)
+
+    # ... Include existing create_slider, on_sl, load_image, run_analysis ...
+    # ... Include existing add_comparison_stage, add_multiple_stages, etc ...
+    # Ensure run_analysis iterates over `self.boxes` (which it does)
+    # Ensure export_bundle iterates over `self.boxes` (which it does)
+
+    # ... Paste the rest of your original methods here (run_analysis, redraw, etc) ...
+    # NOTE: Be sure `redraw` loops over `self.boxes` not `range(25)`
+
+    def redraw(self):
+        self.canvas.delete("all")
+        if self.cv_image is None: return
+        ih, iw = self.cv_image.shape[:2]
+        cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
+        if cw < 10: cw, ch = 800, 600
+        self.scale_factor = min(cw / iw, ch / ih)
+        dw, dh = int(iw * self.scale_factor), int(ih * self.scale_factor)
+        ir = cv2.cvtColor(self.cv_image, cv2.COLOR_BGR2RGB)
+        im = Image.fromarray(ir).resize((dw, dh), Image.LANCZOS)
+        self.tk_img = ImageTk.PhotoImage(im)
+        self.canvas.create_image(0, 0, image=self.tk_img, anchor=tk.NW)
+        try:
+            s0 = int(self.start_sn_entry.get())
+        except:
+            s0 = 1
+        bw, bh = int(self.params["Box Width"]), int(self.params["Box Height"])
+
+        # Iterate over dynamic boxes list
+        for b in self.boxes:
+            if not self.active_mask[b['index']]: continue
+            sx, sy = b['x'] * self.scale_factor, b['y'] * self.scale_factor
+            sw, sh = bw * self.scale_factor, bh * self.scale_factor
+            c = "#00FFFF" if b['locked'] else "#00FF00"
+            self.canvas.create_rectangle(sx, sy, sx + sw, sy + sh, outline=c, width=2 if b['locked'] else 1)
+            self.canvas.create_text(sx, sy - 10, text=f"SN{s0 + b['index']}", fill="yellow", anchor=tk.SW)
+            if 'score' in b['result']:
+                sc = b['result']['score']
+                col = "#00FF00" if sc < 2 else "#FF0000"
+                self.canvas.create_text(sx, sy + sh + 5, text=f"{sc:.1f}", fill=col, anchor=tk.NW)
+
+    # ... Paste remaining methods (on_down, on_drag, on_up, on_rclick, etc) ...
+    # ... Paste export_bundle (ensure loop is `for b in self.boxes`) ...
+
+    # Keep the rest of your class methods (create_slider, load_image, etc.) unchanged
+    # as long as they don't reference `range(25)` explicitly.
+
+    def create_slider(self, parent, l, mn, mx, d):
+        ttk.Label(parent, text=l).pack(anchor="w")
+        v = tk.DoubleVar(value=d)
+        ttk.Scale(parent, from_=mn, to=mx, variable=v, command=lambda x: self.on_sl(l, x)).pack(fill=tk.X, pady=(0, 5))
+        self.sliders[l] = v
+        self.params[l] = d
+
+    def on_sl(self, l, v):
+        self.params[l] = float(v)
+        self.redraw()
+
+    def load_image(self):
+        p = filedialog.askopenfilename()
+        if not p: return
+        self.cv_image = cv2.imread(p)
+
+        # Reset positions to corners for the new image size
+        h, w = self.cv_image.shape[:2]
+        self.boxes[0]['x'], self.boxes[0]['y'] = w * 0.1, h * 0.1
+        self.boxes[-1]['x'], self.boxes[-1]['y'] = w * 0.8, h * 0.8
+
+        self._internal_interpolate()
+        self.redraw()
+
+    def run_analysis(self):
+        if self.cv_image is None: return
+        sat = int(self.params["Saturation Thresh"])
+        bw, bh = int(self.params["Box Width"]), int(self.params["Box Height"])
+
+        for b in self.boxes:
+            if not self.active_mask[b['index']]: continue
+            x, y = int(b['x']), int(b['y'])
+            # Bounds check
+            if x < 0 or y < 0 or x + bw > self.cv_image.shape[1] or y + bh > self.cv_image.shape[0]:
+                continue
+
+            roi = self.cv_image[y:y + bh, x:x + bw]
+            if roi.size == 0: continue
+
+            hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+            mr = cv2.inRange(hsv, np.array([0, sat, 50]), np.array([10, 255, 255])) + \
+                 cv2.inRange(hsv, np.array([170, sat, 50]), np.array([180, 255, 255]))
+            my = cv2.inRange(hsv, np.array([20, sat, 50]), np.array([35, 255, 255]))
+
+            tot = bw * bh
+            r_pct = (cv2.countNonZero(mr) / tot) * 100
+            y_pct = (cv2.countNonZero(my) / tot) * 100
+
+            combined_mask = cv2.bitwise_or(mr, my)
+            total_delaminated_pct = (cv2.countNonZero(combined_mask) / tot) * 100
+            severe_ratio = r_pct / total_delaminated_pct if total_delaminated_pct > 0.1 else 0.0
+            severity_multiplier = 1.0 + (severe_ratio * 0.5)
+            composite_score = total_delaminated_pct * severity_multiplier
+
+            contours_red, _ = cv2.findContours(mr, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            contours_yellow, _ = cv2.findContours(my, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cluster_count = len(contours_red) + len(contours_yellow)
+
+            largest_defect_area = 0
+            for cnt in contours_red + contours_yellow:
+                area = cv2.contourArea(cnt)
+                if area > largest_defect_area: largest_defect_area = area
+            largest_defect_pct = (largest_defect_area / tot) * 100
+
+            b['result'] = {
+                'score': composite_score,
+                'total_delaminated': total_delaminated_pct,
+                'red': r_pct,
+                'yel': y_pct,
+                'severity_index': severity_multiplier,
+                'severe_ratio': severe_ratio,
+                'cluster_count': cluster_count,
+                'largest_defect': largest_defect_pct
+            }
+
+        self.redraw()
+        self.update_analytics_chart()
+
+    def add_comparison_stage(self):
+        folders = filedialog.askdirectory(title="Select Project Folder(s) - Hold Ctrl for Multiple")
+        if not folders: return
+        self.import_single_stage(folders)
+        if len(self.imported_stages) > 0: self.open_stage_manager()
+
+    def add_multiple_stages(self):
+        stageinput = StageImportDialog(self.root, "Import Stages: Initial → Interim → Final")
+        if stageinput.result:
+            for folderpath, stagename in stageinput.result:
+                self.import_single_stage(folderpath, suggestedname=stagename)
+            imported_names = [name for _, name in stageinput.result]
+            messagebox.showinfo("Import Complete", f"Imported stages: {', '.join(imported_names)}")
+
+    def import_single_stage(self, folderpath, suggestedname=None):
+        csv = os.path.join(folderpath, "analysis_data.csv")
+        if not os.path.exists(csv):
+            messagebox.showerror("Error", f"No analysis_data.csv found in {folderpath}")
+            return False
+        if suggestedname:
+            stagename = suggestedname
+        else:
+            dialog = StageTagDialog(self.root, "Identify Stage")
+            stagename = dialog.result
+            if not stagename: return False
+
+        if stagename == "Initial":
+            sequence = 0
+        elif stagename == "Interim":
+            sequence = 50
+        elif stagename == "Final":
+            sequence = 100
+        else:
+            sequence = 75
+
+        originalname = stagename
+        counter = 1
+        while stagename in self.imported_stages:
+            stagename = f"{originalname}_{counter}"
+            counter += 1
+
+        try:
+            df = pd.read_csv(csv)
+            data = {}
+            for _, r in df.iterrows():
+                sn = str(r["Serial Number"]).strip()
+                is_active = r.get("IsActive", True)
+                if isinstance(is_active, str):
+                    is_active = is_active.strip().lower() in ("true", "1", "yes")
+                else:
+                    is_active = bool(is_active)
+
+                if "CompositeScore" in r:
+                    score = float(r["CompositeScore"])
+                elif "Severity Score" in r:
+                    score = float(r["Severity Score"])
+                else:
+                    raise KeyError("Neither 'CompositeScore' nor 'Severity Score' column found in CSV")
+
+                if "Red %" in r:
+                    red = float(r["Red %"])
+                elif "Red" in r:
+                    red = float(r["Red"])
+                else:
+                    red = 0.0
+
+                # --- FIX: READ YELLOW VALUE FROM CSV ---
+                if "Yellow" in r:
+                    yel = float(r["Yellow"])
+                elif "Yellow %" in r:
+                    yel = float(r["Yellow %"])
+                else:
+                    yel = 0.0
+
+                data[sn] = {
+                    "score": score,
+                    "red": red,
+                    "yel": yel,  # <-- FIXED: Now using the variable 'yel' instead of 0
+                    "filename": str(r["Filename"]),
+                    "total_delaminated": r.get("TotalDelaminated", 0),
+                    "severity_index": r.get("SeverityIndex", 1.0),
+                    "severe_ratio": r.get("SevereRatio", 0),
+                    "cluster_count": r.get("ClusterCount", 0),
+                    "largest_defect": r.get("LargestDefect", 0),
+                    "is_active": is_active
+                }
+
+            self.imported_stages[stagename] = {
+                "dir": os.path.join(folderpath, "chips"),
+                "data": data,
+                "sequence": sequence,
+                "folderpath": folderpath
+            }
+            self.update_stage_list()
+            return True
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to import {folderpath}:\n{str(e)}")
+            return False
+
+    def update_stage_list(self):
+        self.lst_stages.delete(0, tk.END)
+        sorted_stages = sorted(self.imported_stages.items(), key=lambda x: x[1].get('sequence', 999))
+        for stage_name, stage_info in sorted_stages:
+            seq = stage_info.get('sequence', 999)
+            self.lst_stages.insert(tk.END, f"[{seq:03d}] {stage_name}")
+
+    def open_dashboard(self):
+        haslive = self.cv_image is not None
+        total_sources = len(self.imported_stages) + (1 if haslive else 0)
+        if total_sources < 2:
+            messagebox.showwarning("Insufficient Data", "Need at least 2 data sources.")
+            return
+        currlist = []
+        try:
+            s0 = int(self.start_sn_entry.get())
+        except:
+            s0 = 1
+        bw, bh = int(self.params["Box Width"]), int(self.params["Box Height"])
+        if haslive:
+            for b in self.boxes:
+                bindex = b["index"]
+                if not self.active_mask[bindex]: continue
+                if "score" not in b["result"]: self.run_analysis()
+                currlist.append({
+                    "sn": str(f"SN{s0 + bindex}"),
+                    "result": b["result"],
+                    "rect": (int(b["x"]), int(b["y"]), bw, bh)
+                })
+        ComparisonReviewDeck(self.root, self.imported_stages, currlist, self.cv_image, self.stage_var.get())
+
+    def export_bundle(self):
+        if self.cv_image is None: return
+        f = filedialog.askdirectory(title="Select Parent Output Folder")
+        if not f: return
+
+        stg = self.stage_var.get()
+        pf = os.path.join(f, f"{stg}CSAMResults")
+        cf = os.path.join(pf, "chips")
+
+        # Ensure directories exist (safe to call even if they exist)
+        os.makedirs(cf, exist_ok=True)
+
+        rows = []
+        bw, bh = int(self.params["Box Width"]), int(self.params["Box Height"])
+        try:
+            s0 = int(self.start_sn_entry.get())
+        except:
+            s0 = 1
+
+        for b in self.boxes:
+            bindex = b["index"]
+            sn = f"SN{s0 + bindex}"
+
+            # Skip inactive unless you want them in the record
+            if not self.active_mask[bindex]:
+                rows.append({
+                    "Stage": stg, "Serial Number": sn, "BoxIndex": bindex, "IsActive": False,
+                    "Filename": "NA", "CompositeScore": 0, "TotalDelaminated": 0,
+                    "Red %": 0, "Yellow": 0, "SeverityIndex": 0, "SevereRatio": 0,
+                    "ClusterCount": 0, "LargestDefect": 0
+                })
+                continue
+
+            if "score" not in b["result"]: continue
+            res = b["result"]
+            x, y = int(b["x"]), int(b["y"])
+
+            # Save chip image (overwrites if SN exists, which is standard behavior)
+            chip = self.cv_image[y:y + bh, x:x + bw]
+            fn = f"{sn}.png"
+            cv2.imwrite(os.path.join(cf, fn), chip)
+
+            # Add to data list
+            rows.append({
+                "Stage": stg,
+                "Serial Number": sn,
+                "BoxIndex": bindex,
+                "IsActive": True,
+                "Filename": fn,
+                "CompositeScore": res.get("score", 0),
+                "TotalDelaminated": res.get("total_delaminated", 0),
+                "Red %": res.get("red", 0),
+                "Yellow": res.get("yel", 0),
+                "SeverityIndex": res.get("severity_index", 1.0),
+                "SevereRatio": res.get("severe_ratio", 0),
+                "ClusterCount": res.get("cluster_count", 0),
+                "LargestDefect": res.get("largest_defect", 0)
+            })
+
+        # --- APPEND LOGIC ---
+        csv_path = os.path.join(pf, "analysis_data.csv")
+        new_df = pd.DataFrame(rows)
+
+        if os.path.exists(csv_path):
+            try:
+                # Load existing, append new data, and save back
+                existing_df = pd.read_csv(csv_path)
+                combined_df = pd.concat([existing_df, new_df], ignore_index=True)
+
+                # Optional: Remove duplicates based on Serial Number if re-exporting same data
+                # combined_df.drop_duplicates(subset=['Serial Number'], keep='last', inplace=True)
+
+                combined_df.to_csv(csv_path, index=False)
+                action = "Updated"
+            except Exception as e:
+                messagebox.showerror("Export Error", f"Could not append to existing CSV:\n{e}")
+                return
+        else:
+            new_df.to_csv(csv_path, index=False)
+            action = "Created"
+
+        # Save labeled overview map (Rename to avoid overwriting previous map if user wants history)
+        # Using timestamp or just overwriting 'current' map
+        v = self.cv_image.copy()
+        for b in self.boxes:
+            if not self.active_mask[b["index"]]: continue
+            x, y = int(b["x"]), int(b["y"])
+            cv2.putText(v, f"SN{s0 + b['index']}", (x, y - 5),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+
+        # Save map with unique name so we don't lose the map of previous batches
+        import time
+        timestamp = int(time.time())
+        cv2.imwrite(os.path.join(pf, f"labeled_map_{s0}_{timestamp}.jpg"), v)
+
+        messagebox.showinfo("Success", f"{action} analysis data in:\n{pf}\n\nProcessed {len(rows)} devices.")
+
+    def on_down(self, e):
+        mx, my = e.x, e.y
+        w = self.params["Box Width"] * self.scale_factor
+        h = self.params["Box Height"] * self.scale_factor
+        for b in self.boxes:
+            if not self.active_mask[b['index']]: continue
+            sx, sy = b['x'] * self.scale_factor, b['y'] * self.scale_factor
+            if sx < mx < sx + w and sy < my < sy + h:
+                self.selected_box_index = b['index']
+                self.drag_data = {"x": mx, "y": my}
+                break
+
+    def on_drag(self, e):
+        if self.selected_box_index is None: return
+        dx = (e.x - self.drag_data["x"]) / self.scale_factor
+        dy = (e.y - self.drag_data["y"]) / self.scale_factor
+
+        # We must find the box by index in the list, as list index may not match 'index' property if filtered
+        # But here self.boxes matches indices essentially.
+        # Safer:
+        box = next((b for b in self.boxes if b['index'] == self.selected_box_index), None)
+        if box:
+            box['x'] += dx
+            box['y'] += dy
+            box['locked'] = True
+
+        self.drag_data = {"x": e.x, "y": e.y}
+        self.redraw()
+
+    def on_up(self, e):
+        if self.selected_box_index is not None:
+            self.run_analysis()
+            self.selected_box_index = None
+
+    def on_rclick(self, e):
+        mx, my = e.x, e.y
+        w = self.params["Box Width"] * self.scale_factor
+        h = self.params["Box Height"] * self.scale_factor
+        for b in self.boxes:
+            if not self.active_mask[b['index']]: continue
+            sx, sy = b['x'] * self.scale_factor, b['y'] * self.scale_factor
+            if sx < mx < sx + w and sy < my < sy + h:
+                b['locked'] = not b['locked']
+                self.redraw()
+                return
+
+    def open_stage_manager(self):
+        if len(self.imported_stages) == 0:
+            messagebox.showinfo("No Stages", "Import stages first before managing them.")
+            return
+        dialog = StageManagerDialog(self.root, self.imported_stages)
+        if dialog.result:
+            for stage_name, new_seq in dialog.result.items():
+                if stage_name in self.imported_stages:
+                    self.imported_stages[stage_name]['sequence'] = new_seq
+            for stage_name in dialog.deleted_stages:
+                if stage_name in self.imported_stages:
+                    del self.imported_stages[stage_name]
+            self.update_stage_list()
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = CSAMAnalyzerV26(root)
+    root.mainloop()
